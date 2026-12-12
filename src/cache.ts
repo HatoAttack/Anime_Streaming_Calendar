@@ -4,13 +4,16 @@
 import type { ScheduleWork } from './schedule'
 
 // 保存形式や判定方法を変えたら上げる。古い版の保存データは読まない
-export const CACHE_VERSION = 1
+export const CACHE_VERSION = 2
 
 export interface CachedSource {
   key: string
   version: number
   // 取得を始めた日時(ISO 8601)
   fetchedAt: string
+  // 取得時の表示期間の開始(UTC ミリ秒)。今クール表示では、表示期間が変わると
+  // 続きの取得を省いた範囲や前クールの引き継ぎ対象が変わるので、鮮度の判定に使う
+  rangeStart: number | null
   works: ScheduleWork[]
   // 取得の一部が欠けていたか
   partial: boolean

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { seasonsForWeek } from '../src/api'
 import { createMemoryCache } from '../src/cache'
 import { buildWeek, type DayColumn } from '../src/calendar'
-import { loadSources, mergeSourceWorks, planSources, type SourceState } from '../src/loader'
+import { CACHE_MAX_AGE_MS, loadSources, mergeSourceWorks, planSources, type SourceState } from '../src/loader'
 import { mergeWorks, normalizeWork, type ScheduleWork } from '../src/schedule'
 import type { Program } from '../src/types'
 import { createMockServer, generateMockWorks, type MockWork } from './fixtures/mockAnnict'
@@ -66,7 +66,7 @@ describe('クール切り替え期の番組表', () => {
     ])
   })
 
-  it('最終話を配信し終えた作品は翌週に推定枠を出さない', () => {
+  it('最終話と確認できた回を配信し終えた作品は翌週に推定枠を出さない', () => {
     const now = new Date('2026-10-12T03:00:00Z')
     const programs = summerWork()
     const finals = programs.slice(-2).map((p) => p.annictId!)
@@ -166,14 +166,14 @@ describe('読み込むクール', () => {
 })
 
 // 実 API の代わりにモックで、取得から番組表までを通して確かめる
-function mockWithCrafted(now: Date): MockWork[] {
+function mockWithCrafted(now: Date, { finalTitled = true, registeredEpisodes = 13 } = {}): MockWork[] {
   const works = generateMockWorks({
     seasons: [{ year: 2026, index: 2 }, { year: 2026, index: 3 }, { year: 2027, index: 0 }],
     registeredUntil: new Date(now.getTime() + 14 * 86400000),
     worksPerSeason: 60,
   })
   const episodeIds = Array.from({ length: 13 }, (_, i) => 900000 + i)
-  const summerPrograms = summerWork().map((p, i) => ({
+  const summerPrograms = summerWork().slice(0, registeredEpisodes * 2).map((p, i) => ({
     annictId: 800000 + i,
     startedAt: p.startedAt,
     rebroadcast: false,
@@ -182,6 +182,7 @@ function mockWithCrafted(now: Date): MockWork[] {
   }))
   // テレビ局の予定を大量に足して、続きのページの取得が必要な作品にする
   for (let i = 0; i < 150; i++) {
+    if (i % 13 >= registeredEpisodes) continue
     summerPrograms.push({
       annictId: 850000 + i,
       startedAt: new Date(Date.UTC(2026, 6, 10, 10) + (i % 13) * 7 * 86400000 + Math.floor(i / 13) * 60000).toISOString(),
@@ -192,7 +193,7 @@ function mockWithCrafted(now: Date): MockWork[] {
   }
   works.push({
     annictId: 1, title: '夏の作品', media: 'TV', officialSiteUrl: null, seasonName: 'SUMMER', seasonSlug: '2026-summer',
-    programs: summerPrograms, episodeIds, watchersCount: 1,
+    programs: summerPrograms, episodeIds: episodeIds.slice(0, registeredEpisodes), finalTitled, watchersCount: 1,
   })
   works.push({
     annictId: 2, title: '秋の作品', media: 'TV', officialSiteUrl: null, seasonName: 'AUTUMN', seasonSlug: '2026-autumn',
@@ -242,6 +243,68 @@ describe('取得から表示まで(モック)', () => {
     expect(summary(days).filter((entry) => entry.workId === 1)).toEqual([])
   })
 
+  it('次の話数が未登録なだけ(全12話の第8話まで登録)では終了扱いせず、推定枠を出す', async () => {
+    vi.useFakeTimers()
+    // 第8話は Netflix 8/29(土)・dアニメストア 8/31(月)。9/2 に開くと次回は未登録
+    const now = new Date('2026-09-02T03:00:00Z')
+    vi.setSystemTime(now)
+    const server = createMockServer({ works: mockWithCrafted(now, { registeredEpisodes: 8, finalTitled: false }), latencyMs: 100 })
+    vi.stubGlobal('fetch', server.fetch)
+    const { states } = await runLoad(now, server)
+    const summer = mergeSourceWorks(states).find((w) => w.annictId === 1)!
+    expect(summer.finalProgramIds).toEqual([])
+    const days = buildWeek(mergeSourceWorks(states), null, now)
+    expect(summary(days).filter((entry) => entry.workId === 1).map(({ date, status }) => [date, status])).toEqual([
+      ['9/5', 'estimated'],
+      ['9/7', 'estimated'],
+    ])
+  })
+
+  it('最終話の遅れ配信は、先行サービスの終了確定後も登録済みの枠として残す', async () => {
+    vi.useFakeTimers()
+    // Netflix は 10/3 に最終話を配信済み(未確認なら 10/10 に推定枠が出る)。dアニメストアの最終話は 10/5
+    const now = new Date('2026-10-06T03:00:00Z')
+    vi.setSystemTime(now)
+    const server = createMockServer({ works: mockWithCrafted(now), latencyMs: 100 })
+    vi.stubGlobal('fetch', server.fetch)
+    const { states } = await runLoad(now, server)
+    const days = buildWeek(mergeSourceWorks(states), null, now)
+    expect(summary(days).filter((entry) => entry.workId === 1).map(({ date, status, services }) => [date, status, services])).toEqual([
+      ['10/5', 'registered', ['danime']],
+    ])
+  })
+
+  it('両端のページに同じサービスがあり、中間ページだけにある今週の特別編成も取得する', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-10-02T03:00:00Z')
+    vi.setSystemTime(now)
+    const programs: MockWork['programs'] = []
+    let id = 700000
+    const push = (startedAt: number, name: string) => programs.push({
+      annictId: id++, startedAt: new Date(startedAt).toISOString(), rebroadcast: false, channel: { annictId: 1, name }, episodeId: null,
+    })
+    const day = 86400000
+    // 古い予定 300 件(Netflix の毎週配信を含む)
+    for (let i = 0; i < 300; i++) push(Date.UTC(2026, 6, 1) + i * 3600000 * 6, i % 10 === 0 ? 'Netflix' : `テレビ局${i % 7}`)
+    // 今週の特別編成(Netflix、10/3 22:30)。古い順でも新しい順でも 100 件目より内側にある
+    push(Date.UTC(2026, 9, 3, 13, 30), 'Netflix')
+    for (let i = 0; i < 99; i++) push(Date.UTC(2026, 9, 1) + i * 3600000, `テレビ局${i % 7}`)
+    // 将来の予定 150 件(Netflix を含む)
+    for (let i = 0; i < 150; i++) push(Date.UTC(2026, 9, 8) + i * 3600000 * 4, i % 10 === 0 ? 'Netflix' : `テレビ局${i % 7}`)
+    const works = mockWithCrafted(now)
+    works.push({
+      annictId: 3, title: '特別編成の作品', media: 'TV', officialSiteUrl: null, seasonName: 'AUTUMN', seasonSlug: '2026-autumn',
+      programs, episodeIds: [], watchersCount: 0,
+    })
+    const server = createMockServer({ works, latencyMs: 100 })
+    vi.stubGlobal('fetch', server.fetch)
+    const { states } = await runLoad(now, server)
+    const days = buildWeek(mergeSourceWorks(states), null, now)
+    expect(summary(days).filter((entry) => entry.workId === 3).map(({ date, time, status }) => [date, time, status])).toEqual([
+      ['10/3', '22:30', 'registered'],
+    ])
+  })
+
   it('再訪時は保存済みの番組表を通信前に表示し、裏で更新する', async () => {
     vi.useFakeTimers()
     const now = new Date('2026-10-02T03:00:00Z')
@@ -256,6 +319,54 @@ describe('取得から表示まで(モック)', () => {
     expect(mergeSourceWorks(firstUpdate).length).toBeGreaterThan(0)
     expect(firstUpdate.some((state) => state.loading)).toBe(true)
     expect(server.requests.length).toBe(firstRequests * 2)
+  })
+
+  it('有効な保存結果があれば通信せずに表示し、表示期間が変わると表示したまま取得し直す', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-10-02T03:00:00Z')
+    vi.setSystemTime(now)
+    const server = createMockServer({ works: mockWithCrafted(now), latencyMs: 100 })
+    vi.stubGlobal('fetch', server.fetch)
+    const cache = createMemoryCache()
+    const load = async (at: Date) => {
+      const updates: SourceState[][] = []
+      const promise = loadSources(planSources(at, null), {
+        token: 't', cache, now: at, maxAgeMs: CACHE_MAX_AGE_MS, onUpdate: (s) => updates.push(s),
+      })
+      await vi.runAllTimersAsync()
+      await promise
+      return updates
+    }
+    await load(now)
+    const requests = server.requests.length
+    const cached = await load(now)
+    expect(server.requests.length).toBe(requests)
+    expect(cached[cached.length - 1].every((state) => !state.loading)).toBe(true)
+    // 翌日は表示期間が変わるので、保存結果を表示したまま取得し直す
+    const nextDay = new Date(now.getTime() + 86400000)
+    const updates = await load(nextDay)
+    expect(server.requests.length).toBeGreaterThan(requests)
+    expect(mergeSourceWorks(updates[0]).length).toBeGreaterThan(0)
+  })
+
+  it('一部が欠けた取得結果で、欠けのない保存結果を上書きしない', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-10-02T03:00:00Z')
+    vi.setSystemTime(now)
+    const server = createMockServer({ works: mockWithCrafted(now), latencyMs: 100 })
+    vi.stubGlobal('fetch', server.fetch)
+    const cache = createMemoryCache()
+    await runLoad(now, server, cache)
+    const good = await cache.read('airing:2026-autumn')
+    vi.stubGlobal('fetch', async (url: string, init: { body: string }) => {
+      const res = await server.fetch(url, init)
+      if (!init.body.includes('SeasonWorks')) return res
+      const body = await res.json()
+      return { ...res, ok: true, status: 200, json: async () => ({ ...body, errors: [{ message: 'partial' }] }) } as Response
+    })
+    const { states } = await runLoad(now, server, cache)
+    expect(states.find((s) => s.source.key === 'airing:2026-autumn')!.partial).toBe(true)
+    expect(await cache.read('airing:2026-autumn')).toEqual(good)
   })
 
   it('一部のクールの取得に失敗しても、保存済みの番組表を残して欠損を知らせる', async () => {

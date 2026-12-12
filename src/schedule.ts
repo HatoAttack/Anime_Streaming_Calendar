@@ -21,7 +21,7 @@ export interface ScheduleWork {
   programs: SchedulePlan[]
   // 全チャンネル(テレビ局を含む)で最も新しい予定の日時。今後の予定の有無の判定に使う
   latestProgramAt: string | null
-  // 話数に次の話数が登録されていない(=最終話の)配信予定の ID。
+  // 最終話と確認できた(最終話と明示され、次の話数が登録されていない)配信予定の ID。
   // null は未確認(取得していない、または取得に失敗した)
   finalProgramIds: number[] | null
   // 各サービスの初回配信まで遡って予定を取得できているか。

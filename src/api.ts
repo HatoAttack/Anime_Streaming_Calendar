@@ -151,7 +151,23 @@ interface ScanResponse {
 
 interface EpisodeProgram {
   annictId: number
-  episode: { annictId: number; nextEpisode: { annictId: number } | null } | null
+  episode: {
+    annictId: number
+    title: string | null
+    numberText: string | null
+    nextEpisode: { annictId: number } | null
+  } | null
+}
+
+// 話数のタイトルや話数表記で最終話と明示されているか
+const FINAL_EPISODE_RE = /最終話|最終回/
+
+// 最終話と確認できる配信予定か。次の話数が未登録なだけ(全 12 話の第 8 話までしか
+// 登録がない場合など)では確定させず、最終話と明示されているものに限る。
+export function isConfirmedFinal(program: EpisodeProgram | null): boolean {
+  const episode = program?.episode
+  if (!episode || episode.nextEpisode !== null) return false
+  return FINAL_EPISODE_RE.test(`${episode.title ?? ''} ${episode.numberText ?? ''}`)
 }
 
 interface AliasResponse<T> {
@@ -450,7 +466,7 @@ async function completeWorks(ctx: FetchContext, works: Work[], mode: FetchMode):
   return normalized
 }
 
-// 今後の予定が全チャンネルにない作品について、最後の予定が最終話かどうかを確かめる。
+// 次回が未登録のサービスがある作品について、最後の予定が最終話と確認できるかを調べる。
 // 取得に失敗した作品は未確認(null)のままにし、推定枠を残す。
 async function fetchFinalEpisodes(
   ctx: FetchContext,
@@ -460,23 +476,24 @@ async function fetchFinalEpisodes(
   const threshold = mode.range.start - GRACE_MS
   const targets = works.filter((work) => {
     if (work.media !== 'TV' && work.media !== 'WEB') return false
-    if (work.programs.length === 0 || !work.latestProgramAt) return false
-    const latest = new Date(work.latestProgramAt).getTime()
-    return latest <= mode.now.getTime() && latest >= threshold
+    // サービスごとの最後の予定が、推定枠の候補(過去 14 日の猶予内)になるか
+    const lastByChannel = new Map<string, number>()
+    for (const plan of work.programs) lastByChannel.set(plan.channelName, new Date(plan.startedAt).getTime())
+    return [...lastByChannel.values()].some((last) => last <= mode.now.getTime() && last >= threshold)
   })
   const pseudo = (work: ScheduleWork) => ({ annictId: work.annictId }) as Work
   await Promise.all(chunk(targets, 10).map(async (batch) => {
     try {
       const { result } = await fetchProgramsBatch<{ nodes: (EpisodeProgram | null)[] }>(
-        ctx, batch.map((work) => ({ work: pseudo(work), after: null })), 'DESC', 50,
-        'nodes { annictId episode { annictId nextEpisode { annictId } } }',
+        ctx, batch.map((work) => ({ work: pseudo(work), after: null })), 'DESC', 100,
+        'nodes { annictId episode { annictId title numberText nextEpisode { annictId } } }',
         { warnOnPartial: false },
       )
       for (const [index, work] of batch.entries()) {
         const page = result[index]
         if (!page) continue
         work.finalProgramIds = page.nodes
-          .filter((node): node is EpisodeProgram => Boolean(node?.episode && node.episode.nextEpisode === null))
+          .filter((node): node is EpisodeProgram => isConfirmedFinal(node))
           .map((node) => node.annictId)
       }
     } catch (e) {

@@ -136,7 +136,7 @@ function formatMinutes(minutes: number): string {
 // 昨日を先頭にした 7 日分のカレンダーを組み立てる。
 // restrictToAiring が true(今クール表示)のときは、各列の日付に登録済みの予定を
 // 実際の日時で表示する。次回が未登録のサービスは、最後の予定から 14 日以内に限り
-// 同じ曜日・時刻に推定枠を出す。最終話まで登録済みで今後の予定がない作品は推定しない。
+// 同じ曜日・時刻に推定枠を出す。最終話と確認できる回を配信し終えたサービスは推定しない。
 // false(他クールのプレビュー)では、サービスごとの最新の予定の曜日・時刻で全作品を並べる。
 export function buildWeek(
   works: readonly ScheduleWork[],
@@ -185,10 +185,11 @@ function plansByService(plans: readonly ServicePlan[]): Map<string, ServicePlan[
   return byService
 }
 
-// 最終話の予定が登録済みで、全チャンネルで今後の予定がない(=配信を終えた)か
+// そのサービスの最後の予定が最終話と確認でき、すでに配信済みか。
+// 他のサービスの登録済みの遅れ配信は、この判定に関係なく表示する。
 function hasEnded(work: ScheduleWork, last: ServicePlan, now: Date): boolean {
   if (!work.finalProgramIds?.includes(last.id)) return false
-  return work.latestProgramAt !== null && new Date(work.latestProgramAt).getTime() <= now.getTime()
+  return last.start <= now.getTime() + JST_OFFSET_MS
 }
 
 function airingOccurrences(

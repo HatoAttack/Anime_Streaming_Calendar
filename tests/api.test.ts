@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fetchSeasonWorks } from '../src/api'
+import { fetchSeasonWorks, isConfirmedFinal } from '../src/api'
 import type { Program } from '../src/types'
 
 afterEach(() => vi.unstubAllGlobals())
@@ -130,5 +130,23 @@ describe('fetchSeasonWorks', () => {
     const works = await fetchSeasonWorks('test-token', '2026-autumn', onWarning)
     expect(works[0].programs).toHaveLength(1)
     expect(onWarning).toHaveBeenCalledOnce()
+  })
+})
+
+describe('isConfirmedFinal', () => {
+  const episode = (title: string | null, next: boolean) => ({
+    annictId: 1,
+    episode: { annictId: 1, title, numberText: '第12話', nextEpisode: next ? { annictId: 2 } : null },
+  })
+
+  it('最終話と明示され、次の話数がない回だけを最終話とみなす', () => {
+    expect(isConfirmedFinal(episode('最終話 旅の終わり', false))).toBe(true)
+    expect(isConfirmedFinal(episode('最終回スペシャル', false))).toBe(true)
+  })
+
+  it('次の話数が未登録なだけ、または話数が欠けている回は確定させない', () => {
+    expect(isConfirmedFinal(episode('約束', false))).toBe(false)
+    expect(isConfirmedFinal(episode('最終話', true))).toBe(false)
+    expect(isConfirmedFinal({ annictId: 1, episode: null })).toBe(false)
   })
 })

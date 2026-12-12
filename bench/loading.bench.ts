@@ -86,15 +86,15 @@ for (const [label, iso] of SCENARIOS) {
       const first = await measureCurrent(now, cache)
       const firstRequests = server.requests.length
       rows.push(`|${label} ${date}|初回|${firstRequests}|${seconds(first.firstDisplayMs)}|${seconds(first.completeMs)}|`)
-      // 30 分以内の再訪は保存済みの結果だけで表示し、それより後は表示したまま裏で取得し直す
+      // 1 時間以内の再訪は保存済みの結果だけで表示し、それより後は表示したまま裏で取得し直す
       const { CACHE_MAX_AGE_MS } = await import('../src/loader')
       const before = server.requests.length
       const recent = await measureCurrent(now, cache, CACHE_MAX_AGE_MS)
-      rows.push(`|${label} ${date}|再訪(30分以内)|${server.requests.length - before}|${seconds(recent.firstDisplayMs)}|${seconds(recent.completeMs)}|`)
+      rows.push(`|${label} ${date}|再訪(1時間以内)|${server.requests.length - before}|${seconds(recent.firstDisplayMs)}|${seconds(recent.completeMs)}|`)
       vi.setSystemTime(Date.now() + CACHE_MAX_AGE_MS)
       const afterRecent = server.requests.length
       const revisit = await measureCurrent(now, cache, CACHE_MAX_AGE_MS)
-      rows.push(`|${label} ${date}|再訪(30分以降)|${server.requests.length - afterRecent}|${seconds(revisit.firstDisplayMs)}|${seconds(revisit.completeMs)}|`)
+      rows.push(`|${label} ${date}|再訪(1時間以降)|${server.requests.length - afterRecent}|${seconds(revisit.firstDisplayMs)}|${seconds(revisit.completeMs)}|`)
       void firstRequests
     }
     vi.useRealTimers()

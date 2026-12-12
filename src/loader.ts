@@ -66,7 +66,7 @@ export interface LoadOptions {
 }
 
 // 再訪時に取得し直さずに使う保存結果の鮮度
-export const CACHE_MAX_AGE_MS = 30 * 60 * 1000
+export const CACHE_MAX_AGE_MS = 60 * 60 * 1000
 
 export async function loadSources(sources: readonly Source[], options: LoadOptions): Promise<SourceState[]> {
   const queue = options.queue ?? new RequestQueue()
@@ -83,9 +83,11 @@ export async function loadSources(sources: readonly Source[], options: LoadOptio
       states[index] = { ...states[index], ...patch }
       emit()
     }
-    const cached = await options.cache.read(source.key)
+    const rangeStart = source.kind === 'full' ? null : range.start
+    const cached = await options.cache.read(source.key).catch(() => null)
     if (cached) {
-      const fresh = options.maxAgeMs !== undefined && !cached.partial &&
+      // 欠けがなく、今の表示期間で取得した結果なら、期限内は取得し直さない
+      const fresh = options.maxAgeMs !== undefined && !cached.partial && cached.rangeStart === rangeStart &&
         Date.now() - new Date(cached.fetchedAt).getTime() < options.maxAgeMs
       update({ works: cached.works, fetchedAt: cached.fetchedAt, partial: cached.partial, loading: !fresh })
       if (fresh) return
@@ -106,9 +108,10 @@ export async function loadSources(sources: readonly Source[], options: LoadOptio
     try {
       if (source.kind === 'carry') await fetchCarryOver(ctx, source.season, { mode, onWorks })
       else await fetchSeason(ctx, source.season, { mode: source.kind === 'full' ? { kind: 'full' } : mode, onWorks })
-      const entry = { key: source.key, version: CACHE_VERSION, fetchedAt: startedAt, works: fresh, partial: warned }
+      const entry = { key: source.key, version: CACHE_VERSION, fetchedAt: startedAt, rangeStart, works: fresh, partial: warned }
       update({ works: [...fresh], fetchedAt: startedAt, partial: warned, loading: false })
-      await options.cache.write(entry).catch(() => undefined)
+      // 一部が欠けた結果で、欠けのない保存結果を上書きしない
+      if (!warned || !cached || cached.partial) await options.cache.write(entry).catch(() => undefined)
     } catch (e) {
       if (e instanceof AbortedError || options.signal?.aborted) return
       // 表示済みのデータは消さず、欠損として知らせる

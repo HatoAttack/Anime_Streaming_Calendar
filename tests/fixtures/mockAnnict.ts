@@ -18,8 +18,10 @@ export interface MockWork {
   seasonName: 'WINTER' | 'SPRING' | 'SUMMER' | 'AUTUMN' | null
   seasonSlug: string
   programs: MockProgram[]
-  // 話数の annictId(sortNumber 順)。最後の要素が最終話
+  // 登録済みの話数の annictId(sortNumber 順)
   episodeIds: number[]
+  // 最後の話数のタイトルに「最終話」と書かれているか(全話の登録が済んでいるか)
+  finalTitled?: boolean
   watchersCount: number
 }
 
@@ -111,6 +113,7 @@ export function generateMockWorks(options: GenerateOptions): MockWork[] {
         seasonSlug: `${season.year}-${SLUGS[season.index]}`,
         programs,
         episodeIds: episodes,
+        finalTitled: true,
         watchersCount: Math.floor(random() * 10000),
       })
     }
@@ -153,9 +156,12 @@ function programNode(program: MockProgram, work: MockWork, withEpisode: boolean)
   }
   if (withEpisode) {
     const index = work.episodeIds.indexOf(program.episodeId ?? -1)
+    const isLast = index === work.episodeIds.length - 1
     node.episode = index < 0 ? null : {
       annictId: work.episodeIds[index],
-      nextEpisode: index + 1 < work.episodeIds.length ? { annictId: work.episodeIds[index + 1] } : null,
+      title: isLast && work.finalTitled ? '最終話 旅の終わり' : `サブタイトル${index + 1}`,
+      numberText: `第${index + 1}話`,
+      nextEpisode: isLast ? null : { annictId: work.episodeIds[index + 1] },
     }
   }
   return node
