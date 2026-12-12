@@ -1,5 +1,7 @@
 import { weekColumnMonths } from './calendar'
-import type { ProgramConnection, Work } from './types'
+import { normalizeWork, type ScheduleWork } from './schedule'
+import { matchService } from './services'
+import type { Program, ProgramConnection, Work } from './types'
 
 // クールは年と 0-3 のインデックス(0: 冬 / 1: 春 / 2: 夏 / 3: 秋)で表す
 export interface Season {
@@ -40,12 +42,13 @@ export function sameSeason(a: Season, b: Season): boolean {
   return a.year === b.year && a.index === b.index
 }
 
-// カレンダーに並ぶ 7 列の日付が属するクール(重複なし)。
-// クールの変わり目の週は夏と秋のように 2 つ返るので、両方を読み込んで混在させる。
+// 今クール表示で作品一覧をまるごと読み込むクール(重複なし)。
+// 7 列の日付に加え、その 14 日後までにかかるクールも含める。クール開始前の
+// 週に先行して始まる次クールの第 1 話を、前クールの日付の列に出すため。
 export function seasonsForWeek(now: Date = new Date()): Season[] {
   const seen = new Set<string>()
   const seasons: Season[] = []
-  for (const { year, month } of weekColumnMonths(now)) {
+  for (const { year, month } of weekColumnMonths(now, 14)) {
     const season = { year, index: Math.floor((month - 1) / 3) }
     const key = seasonSlug(season)
     if (seen.has(key)) continue
@@ -64,20 +67,10 @@ export function seasonsLabel(seasons: Season[]): string {
   return seasons.map(seasonLabel).join(' / ')
 }
 
-const QUERY = `
-query SeasonWorks($seasons: [String!], $after: String) {
-  searchWorks(
-    seasons: $seasons
-    orderBy: { field: WATCHERS_COUNT, direction: DESC }
-    first: 50
-    after: $after
-  ) {
-    pageInfo {
-      hasNextPage
-      endCursor
-    }
-    nodes {
-      annictId
+// ---- 取得処理 ----
+
+const PROGRAM_FIELDS = 'annictId startedAt rebroadcast channel { annictId name }'
+const WORK_FIELDS = `annictId
       title
       media
       officialSiteUrl
@@ -86,15 +79,51 @@ query SeasonWorks($seasons: [String!], $after: String) {
       # 100件を超える作品は pageInfo から続きのページを取得する。
       programs(orderBy: { field: STARTED_AT, direction: DESC }, first: 100) {
         pageInfo { hasNextPage endCursor }
-        nodes {
-          startedAt
-          rebroadcast
-          channel {
-            annictId
-            name
-          }
-        }
+        nodes { ${PROGRAM_FIELDS} }
+      }`
+
+const SEASON_QUERY = `
+query SeasonWorks($seasons: [String!], $after: String) {
+  searchWorks(
+    seasons: $seasons
+    orderBy: { field: WATCHERS_COUNT, direction: DESC }
+    first: 50
+    after: $after
+  ) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ${WORK_FIELDS}
+    }
+  }
+}
+`
+
+// 前クールから配信が続く作品を探すための軽いクエリ。作品ごとに最新の予定 1 件だけを見る
+const SCAN_QUERY = `
+query SeasonScan($seasons: [String!], $after: String) {
+  searchWorks(
+    seasons: $seasons
+    orderBy: { field: WATCHERS_COUNT, direction: DESC }
+    first: 50
+    after: $after
+  ) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      annictId
+      media
+      programs(orderBy: { field: STARTED_AT, direction: DESC }, first: 1) {
+        nodes { startedAt }
       }
+    }
+  }
+}
+`
+
+const WORKS_BY_IDS_QUERY = `
+query WorksByIds($ids: [Int!]) {
+  searchWorks(annictIds: $ids, first: 50) {
+    nodes {
+      ${WORK_FIELDS}
     }
   }
 }
@@ -110,8 +139,23 @@ interface SearchWorksResponse {
   errors?: { message: string }[]
 }
 
-interface MoreProgramsResponse {
-  data?: Record<string, { nodes: ({ programs: ProgramConnection | null } | null)[] }>
+interface ScanResponse {
+  data?: {
+    searchWorks: {
+      pageInfo: { hasNextPage: boolean; endCursor: string | null }
+      nodes: ({ annictId: number; media: Work['media']; programs: { nodes: ({ startedAt: string } | null)[] } | null } | null)[]
+    }
+  }
+  errors?: { message: string }[]
+}
+
+interface EpisodeProgram {
+  annictId: number
+  episode: { annictId: number; nextEpisode: { annictId: number } | null } | null
+}
+
+interface AliasResponse<T> {
+  data?: Record<string, { nodes: ({ programs: T | null } | null)[] } | null>
   errors?: { message: string }[]
 }
 
@@ -119,114 +163,398 @@ interface MoreProgramsResponse {
 // 本番ビルド(GitHub Pages などの静的ホスティング)では Annict API を直接呼ぶ
 const GRAPHQL_ENDPOINT = import.meta.env.DEV ? '/graphql' : 'https://api.annict.com/graphql'
 
+const DAY_MS = 24 * 60 * 60 * 1000
+// 最後の登録予定からこの期間は推定枠を出す(calendar.ts と揃える)
+const GRACE_MS = 14 * DAY_MS
+// 同時に送るリクエスト数。Annict のレート制限(トークンごとに毎分 600 件)に十分収まる
+const DEFAULT_CONCURRENCY = 3
+
+export class AbortedError extends Error {
+  constructor() {
+    super('aborted')
+    this.name = 'AbortedError'
+  }
+}
+
+// 同時実行数を制限するキュー。429 を受けたら Retry-After の間キュー全体を止める
+export class RequestQueue {
+  private active = 0
+  private waiting: (() => void)[] = []
+  private pausedUntil = 0
+  requestCount = 0
+
+  constructor(private readonly concurrency = DEFAULT_CONCURRENCY) {}
+
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    if (this.active >= this.concurrency) {
+      await new Promise<void>((resolve) => this.waiting.push(resolve))
+    } else {
+      this.active++
+    }
+    try {
+      return await task()
+    } finally {
+      const next = this.waiting.shift()
+      if (next) next()
+      else this.active--
+    }
+  }
+
+  pause(ms: number): void {
+    this.pausedUntil = Math.max(this.pausedUntil, Date.now() + ms)
+  }
+
+  async waitIfPaused(): Promise<void> {
+    const wait = this.pausedUntil - Date.now()
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait))
+  }
+}
+
+export interface FetchContext {
+  token: string
+  queue: RequestQueue
+  signal?: AbortSignal
+  // 取得の一部が欠けたとき(GraphQL の部分エラーや続きの取得の失敗)に呼ぶ
+  onWarning?: () => void
+}
+
+function checkAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new AbortedError()
+}
+
 async function requestGraphql<T extends { data?: unknown; errors?: { message: string }[] }>(
-  token: string,
+  ctx: FetchContext,
   query: string,
   variables: Record<string, unknown>,
-  onWarning?: () => void,
+  { warnOnPartial = true }: { warnOnPartial?: boolean } = {},
 ): Promise<T> {
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const res = await fetch(GRAPHQL_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ query, variables }),
-    })
-    if (res.status === 401) {
-      throw new Error('認証に失敗しました。アクセストークンを確認してください。')
+  return ctx.queue.run(async () => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await ctx.queue.waitIfPaused()
+      checkAborted(ctx.signal)
+      ctx.queue.requestCount++
+      let res: Response
+      try {
+        res = await fetch(GRAPHQL_ENDPOINT, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${ctx.token}`,
+          },
+          body: JSON.stringify({ query, variables }),
+          signal: ctx.signal,
+        })
+      } catch (e) {
+        if (ctx.signal?.aborted) throw new AbortedError()
+        throw e
+      }
+      if (res.status === 401) {
+        throw new Error('認証に失敗しました。アクセストークンを確認してください。')
+      }
+      if (res.status === 429 && attempt < 4) {
+        const retryAfter = Number(res.headers.get('Retry-After'))
+        const delay = Number.isFinite(retryAfter) && retryAfter > 0
+          ? retryAfter * 1000
+          : Math.min(1000 * 2 ** attempt, 8000)
+        ctx.queue.pause(delay)
+        continue
+      }
+      if (!res.ok) throw new Error(`Annict API エラー (HTTP ${res.status})`)
+      const json = await res.json() as T
+      checkAborted(ctx.signal)
+      // GraphQL は HTTP 200 でも一部フィールドだけ失敗する。取得できた
+      // データは使い、画面に欠損の可能性を知らせる。
+      if (json.errors?.length) {
+        if (!json.data) throw new Error(`Annict API エラー: ${json.errors[0].message}`)
+        if (warnOnPartial) ctx.onWarning?.()
+      }
+      return json
     }
-    if (res.status === 429 && attempt < 4) {
-      const retryAfter = Number(res.headers.get('Retry-After'))
-      const delay = Number.isFinite(retryAfter) && retryAfter > 0
-        ? retryAfter * 1000
-        : Math.min(1000 * 2 ** attempt, 8000)
-      await new Promise((resolve) => setTimeout(resolve, delay))
-      continue
-    }
-    if (!res.ok) throw new Error(`Annict API エラー (HTTP ${res.status})`)
-    const json = await res.json() as T
-    // GraphQL は HTTP 200 でも一部フィールドだけ失敗する。取得できた
-    // データは使い、画面に欠損の可能性を知らせる。
-    if (json.errors?.length) {
-      if (!json.data) throw new Error(`Annict API エラー: ${json.errors[0].message}`)
-      onWarning?.()
-    }
-    return json
-  }
-  throw new Error('Annict API のリクエストを再試行できませんでした。')
+    throw new Error('Annict API のリクエストを再試行できませんでした。')
+  })
 }
 
-// 複数作品の続きのページを GraphQL の別名で 1 リクエストにまとめる。
-async function completePrograms(token: string, works: Work[], onWarning?: () => void): Promise<void> {
-  const pending = works.filter((work) =>
-    (work.media === 'TV' || work.media === 'WEB') && work.programs?.pageInfo.hasNextPage,
-  )
-  const seenCursors = new Map<number, Set<string>>()
-  while (pending.length > 0) {
-    const batch = pending.splice(0, 5)
-    const variables: Record<string, unknown> = {}
-    const declarations: string[] = []
-    const selections: string[] = []
-    for (const [index, work] of batch.entries()) {
-      const after = work.programs?.pageInfo.endCursor
-      const seen = seenCursors.get(work.annictId) ?? new Set<string>()
-      if (!after || seen.has(after)) {
-        throw new Error(`Annict API のページングに失敗しました (${work.title})`)
-      }
-      seen.add(after)
-      seenCursors.set(work.annictId, seen)
-      variables[`id${index}`] = work.annictId
+function chunk<T>(items: readonly T[], size: number): T[][] {
+  const result: T[][] = []
+  for (let i = 0; i < items.length; i += size) result.push(items.slice(i, i + size))
+  return result
+}
+
+// 複数作品の配信予定を GraphQL の別名で 1 リクエストにまとめて取得する
+async function fetchProgramsBatch<T>(
+  ctx: FetchContext,
+  items: { work: Work; after: string | null }[],
+  direction: 'ASC' | 'DESC',
+  first: number,
+  fields: string,
+  options?: { warnOnPartial?: boolean },
+): Promise<{ result: (T | null)[]; hadErrors: boolean }> {
+  const variables: Record<string, unknown> = {}
+  const declarations: string[] = []
+  const selections: string[] = []
+  for (const [index, { work, after }] of items.entries()) {
+    variables[`id${index}`] = work.annictId
+    declarations.push(`$id${index}: Int!`)
+    let afterArg = ''
+    if (after) {
       variables[`after${index}`] = after
-      declarations.push(`$id${index}: Int!, $after${index}: String!`)
-      selections.push(`w${index}: searchWorks(annictIds: [$id${index}], first: 1) {
-        nodes { programs(orderBy: { field: STARTED_AT, direction: DESC }, first: 100, after: $after${index}) {
-          pageInfo { hasNextPage endCursor }
-          nodes { startedAt rebroadcast channel { annictId name } }
+      declarations.push(`$after${index}: String!`)
+      afterArg = `, after: $after${index}`
+    }
+    selections.push(`w${index}: searchWorks(annictIds: [$id${index}], first: 1) {
+        nodes { programs(orderBy: { field: STARTED_AT, direction: ${direction} }, first: ${first}${afterArg}) {
+          ${fields}
         } }
       }`)
-    }
-    const query = `query MorePrograms(${declarations.join(', ')}) { ${selections.join('\n')} }`
-    const json = await requestGraphql<MoreProgramsResponse>(token, query, variables, onWarning)
-    for (const [index, work] of batch.entries()) {
-      const next = json.data?.[`w${index}`]?.nodes?.[0]?.programs
-      if (!next || !work.programs) {
-        if (json.errors?.length) continue
-        throw new Error(`Annict API の配信予定を取得できませんでした (${work.title})`)
-      }
-      work.programs.nodes.push(...next.nodes)
-      work.programs.pageInfo = next.pageInfo
-      if (next.pageInfo.hasNextPage) pending.push(work)
-    }
+  }
+  const query = `query Programs(${declarations.join(', ')}) { ${selections.join('\n')} }`
+  const json = await requestGraphql<AliasResponse<T>>(ctx, query, variables, options)
+  return {
+    result: items.map((_, index) => json.data?.[`w${index}`]?.nodes?.[0]?.programs ?? null),
+    hadErrors: Boolean(json.errors?.length),
   }
 }
 
-// 今クールの作品と放送・配信予定を全件取得する(50件ずつページング)
-export async function fetchSeasonWorks(
-  token: string,
-  seasonSlug: string,
-  onWarning?: () => void,
-): Promise<Work[]> {
-  const works: Work[] = []
-  let after: string | null = null
+// 降順の続きのページをたどる。作品をまたいで 5 件ずつまとめ、まとめた単位は並列に送る。
+// until を渡すと、取得済みの最も古い予定がその時刻より前になった作品はそこで止める。
+async function completeDescending(ctx: FetchContext, works: Work[], until?: number): Promise<void> {
+  const needsMore = (work: Work) => Boolean(work.programs?.pageInfo.hasNextPage) &&
+    (until === undefined || oldestStart(work.programs!.nodes) >= until)
+  let pending = works.filter(needsMore)
+  const seenCursors = new Map<number, Set<string>>()
+  while (pending.length > 0) {
+    const next: Work[] = []
+    await Promise.all(chunk(pending, 5).map(async (batch) => {
+      for (const work of batch) {
+        const after = work.programs?.pageInfo.endCursor
+        const seen = seenCursors.get(work.annictId) ?? new Set<string>()
+        if (!after || seen.has(after)) {
+          throw new Error(`Annict API のページングに失敗しました (${work.title})`)
+        }
+        seen.add(after)
+        seenCursors.set(work.annictId, seen)
+      }
+      const { result, hadErrors } = await fetchProgramsBatch<ProgramConnection>(
+        ctx,
+        batch.map((work) => ({ work, after: work.programs!.pageInfo.endCursor })),
+        'DESC', 100, `pageInfo { hasNextPage endCursor }\n          nodes { ${PROGRAM_FIELDS} }`,
+      )
+      for (const [index, work] of batch.entries()) {
+        const page = result[index]
+        if (!page || !work.programs) {
+          if (hadErrors) continue
+          throw new Error(`Annict API の配信予定を取得できませんでした (${work.title})`)
+        }
+        work.programs.nodes.push(...page.nodes)
+        work.programs.pageInfo = page.pageInfo
+        if (needsMore(work)) next.push(work)
+      }
+    }))
+    pending = next
+  }
+}
 
+function serviceKeys(nodes: readonly (Program | null)[]): Set<string> {
+  const keys = new Set<string>()
+  for (const program of nodes) {
+    if (!program || program.rebroadcast) continue
+    const service = matchService(program.channel.name)
+    if (service) keys.add(service.key)
+  }
+  return keys
+}
+
+function oldestStart(nodes: readonly (Program | null)[]): number {
+  let oldest = Infinity
+  for (const program of nodes) {
+    if (program) oldest = Math.min(oldest, new Date(program.startedAt).getTime())
+  }
+  return oldest
+}
+
+export type FetchMode =
+  // 今クール表示。表示期間に関係しない履歴の取得を省く
+  | { kind: 'airing'; range: { start: number; end: number }; now: Date }
+  // 他クールのプレビュー。全履歴を取得する
+  | { kind: 'full' }
+
+// 1 ページ分の作品について、表示に必要な配信予定をそろえて正規化する。
+// 今クール表示では、降順に表示期間の開始の 14 日前までたどり(推定枠と遅れ配信の判定に
+// 使う範囲)、昇順の先頭ページで各サービスの初回を得る。降順のページにしか出てこない
+// サービス(途中から配信を始めたもの)がある作品だけ、現行どおり最後のページまでたどる。
+async function completeWorks(ctx: FetchContext, works: Work[], mode: FetchMode): Promise<ScheduleWork[]> {
+  const shown = works.filter((work) => work.media === 'TV' || work.media === 'WEB')
+  if (mode.kind === 'full') {
+    await completeDescending(ctx, shown)
+    return works.map((work) => normalizeWork(work))
+  }
+
+  const threshold = mode.range.start - GRACE_MS
+  const skipped = new Set<number>()
+  const needFull: Work[] = []
+  const relevant: Work[] = []
+  for (const work of shown) {
+    const programs = work.programs
+    if (!programs?.pageInfo.hasNextPage) continue
+    const latest = programs.nodes.find((program) => program)
+    if (!latest || new Date(latest.startedAt).getTime() < threshold) {
+      // どのサービスも表示対象にならないので続きを取得しない
+      skipped.add(work.annictId)
+    } else {
+      relevant.push(work)
+    }
+  }
+  await completeDescending(ctx, relevant, threshold)
+  const needAscending = relevant.filter((work) => work.programs?.pageInfo.hasNextPage)
+
+  // 昇順に、降順のページに出てくる全サービスの初回が見つかるまで(または 2 つの
+  // 範囲がつながるまで)たどる。途中から配信を始めたサービスも、多くは数ページで見つかる。
+  let pending = needAscending.map((work) => ({ work, nodes: [] as (Program | null)[], after: null as string | null }))
+  while (pending.length > 0) {
+    const next: typeof pending = []
+    await Promise.all(chunk(pending, 10).map(async (batch) => {
+      const { result } = await fetchProgramsBatch<ProgramConnection>(
+        ctx, batch.map(({ work, after }) => ({ work, after })), 'ASC', 100,
+        `pageInfo { hasNextPage endCursor }\n          nodes { ${PROGRAM_FIELDS} }`,
+      )
+      for (const [index, state] of batch.entries()) {
+        const page = result[index]
+        if (!page) {
+          needFull.push(state.work)
+          continue
+        }
+        state.nodes.push(...page.nodes)
+        const descending = state.work.programs!
+        const newestAscending = Math.max(...state.nodes.map((p) => (p ? new Date(p.startedAt).getTime() : -Infinity)))
+        const overlaps = !page.pageInfo.hasNextPage || oldestStart(descending.nodes) <= newestAscending
+        const ascendingKeys = serviceKeys(state.nodes)
+        const missing = [...serviceKeys(descending.nodes)].some((key) => !ascendingKeys.has(key))
+        if (overlaps || !missing) {
+          // 2 つの範囲の間の予定は、表示にも初回の判定にも影響しないので省く
+          descending.nodes.push(...state.nodes)
+          descending.pageInfo = { hasNextPage: false, endCursor: null }
+        } else if (!page.pageInfo.endCursor || page.pageInfo.endCursor === state.after) {
+          needFull.push(state.work)
+        } else {
+          state.after = page.pageInfo.endCursor
+          next.push(state)
+        }
+      }
+    }))
+    pending = next
+  }
+  await completeDescending(ctx, needFull)
+
+  const normalized = works.map((work) => normalizeWork(work, !skipped.has(work.annictId)))
+  await fetchFinalEpisodes(ctx, normalized, mode)
+  return normalized
+}
+
+// 今後の予定が全チャンネルにない作品について、最後の予定が最終話かどうかを確かめる。
+// 取得に失敗した作品は未確認(null)のままにし、推定枠を残す。
+async function fetchFinalEpisodes(
+  ctx: FetchContext,
+  works: ScheduleWork[],
+  mode: Extract<FetchMode, { kind: 'airing' }>,
+): Promise<void> {
+  const threshold = mode.range.start - GRACE_MS
+  const targets = works.filter((work) => {
+    if (work.media !== 'TV' && work.media !== 'WEB') return false
+    if (work.programs.length === 0 || !work.latestProgramAt) return false
+    const latest = new Date(work.latestProgramAt).getTime()
+    return latest <= mode.now.getTime() && latest >= threshold
+  })
+  const pseudo = (work: ScheduleWork) => ({ annictId: work.annictId }) as Work
+  await Promise.all(chunk(targets, 10).map(async (batch) => {
+    try {
+      const { result } = await fetchProgramsBatch<{ nodes: (EpisodeProgram | null)[] }>(
+        ctx, batch.map((work) => ({ work: pseudo(work), after: null })), 'DESC', 50,
+        'nodes { annictId episode { annictId nextEpisode { annictId } } }',
+        { warnOnPartial: false },
+      )
+      for (const [index, work] of batch.entries()) {
+        const page = result[index]
+        if (!page) continue
+        work.finalProgramIds = page.nodes
+          .filter((node): node is EpisodeProgram => Boolean(node?.episode && node.episode.nextEpisode === null))
+          .map((node) => node.annictId)
+      }
+    } catch (e) {
+      if (e instanceof AbortedError) throw e
+      // 終了判定の材料が取れなくても表示は続ける(推定枠が残るだけ)
+    }
+  }))
+}
+
+export interface SeasonFetchOptions {
+  mode: FetchMode
+  // 50 作品のページごとに、配信予定がそろった作品を渡す
+  onWorks?: (works: ScheduleWork[]) => void
+}
+
+// クールの作品と配信予定を取得する。作品一覧の次のページの取得と、
+// 取得済みページの続きの取得は並行して進める。
+export async function fetchSeason(
+  ctx: FetchContext,
+  season: Season,
+  { mode, onWorks }: SeasonFetchOptions,
+): Promise<ScheduleWork[]> {
+  const all: ScheduleWork[] = []
+  const completions: Promise<void>[] = []
+  let after: string | null = null
+  const seenCursors = new Set<string>()
+  try {
+    while (true) {
+      const json: SearchWorksResponse = await requestGraphql<SearchWorksResponse>(
+        ctx, SEASON_QUERY, { seasons: [seasonSlug(season)], after },
+      )
+      const search = json.data?.searchWorks
+      if (!search) throw new Error('Annict API から予期しない応答が返りました。')
+      const pageWorks = (search.nodes ?? []).filter((work): work is Work => Boolean(work))
+      completions.push(completeWorks(ctx, pageWorks, mode).then((works) => {
+        all.push(...works)
+        onWorks?.(works)
+      }))
+      if (!search.pageInfo.hasNextPage) break
+      if (!search.pageInfo.endCursor || seenCursors.has(search.pageInfo.endCursor)) {
+        throw new Error('Annict API の作品一覧のページングに失敗しました。')
+      }
+      seenCursors.add(search.pageInfo.endCursor)
+      after = search.pageInfo.endCursor
+    }
+  } finally {
+    // 途中で失敗しても、取得済みページの処理は最後まで待つ(結果は onWorks で渡る)
+    const results = await Promise.allSettled(completions)
+    const failure = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+    if (failure) {
+      throw failure.reason
+    }
+  }
+  return all
+}
+
+// 前クールから配信が続いている作品を取得する。前クールの作品一覧を軽いクエリで調べ、
+// 最新の予定が表示期間の開始から 14 日前以降にある作品だけを個別に取得する。
+export async function fetchCarryOver(
+  ctx: FetchContext,
+  season: Season,
+  { mode, onWorks }: { mode: Extract<FetchMode, { kind: 'airing' }>; onWorks?: (works: ScheduleWork[]) => void },
+): Promise<ScheduleWork[]> {
+  const threshold = mode.range.start - GRACE_MS
+  const ids: number[] = []
+  let after: string | null = null
   const seenCursors = new Set<string>()
   while (true) {
-    const json: SearchWorksResponse = await requestGraphql<SearchWorksResponse>(
-      token, QUERY, { seasons: [seasonSlug], after }, onWarning,
+    const json: ScanResponse = await requestGraphql<ScanResponse>(
+      ctx, SCAN_QUERY, { seasons: [seasonSlug(season)], after },
     )
-    const search: NonNullable<SearchWorksResponse['data']>['searchWorks'] | undefined = json.data?.searchWorks
-    if (!search) {
-      throw new Error('Annict API から予期しない応答が返りました。')
-    }
-
-    const pageWorks: Work[] = []
+    const search = json.data?.searchWorks
+    if (!search) throw new Error('Annict API から予期しない応答が返りました。')
     for (const work of search.nodes ?? []) {
-      if (work) pageWorks.push(work)
+      if (!work || (work.media !== 'TV' && work.media !== 'WEB')) continue
+      const latest = work.programs?.nodes?.[0]
+      if (latest && new Date(latest.startedAt).getTime() >= threshold) ids.push(work.annictId)
     }
-    await completePrograms(token, pageWorks, onWarning)
-    works.push(...pageWorks)
     if (!search.pageInfo.hasNextPage) break
     if (!search.pageInfo.endCursor || seenCursors.has(search.pageInfo.endCursor)) {
       throw new Error('Annict API の作品一覧のページングに失敗しました。')
@@ -235,21 +563,24 @@ export async function fetchSeasonWorks(
     after = search.pageInfo.endCursor
   }
 
-  return works
+  const all: ScheduleWork[] = []
+  await Promise.all(chunk(ids, 50).map(async (batch) => {
+    const json = await requestGraphql<SearchWorksResponse>(ctx, WORKS_BY_IDS_QUERY, { ids: batch })
+    const works = (json.data?.searchWorks.nodes ?? []).filter((work): work is Work => Boolean(work))
+    const completed = await completeWorks(ctx, works, mode)
+    all.push(...completed)
+    onWorks?.(completed)
+  }))
+  return all
 }
 
-// 複数クールをまとめて取得する(クールの変わり目の週で夏と秋を混在させるため)。
-// 同じ作品が両方のクールに登録されていることがあるので annictId で重複を除く。
-export async function fetchWorksForSeasons(
+// 互換用: 1 クール分を全件取得する(テストや外部スクリプトから使う)
+export async function fetchSeasonWorks(
   token: string,
-  seasons: Season[],
+  slug: string,
   onWarning?: () => void,
-): Promise<Work[]> {
-  const byId = new Map<number, Work>()
-  for (const season of seasons) {
-    for (const work of await fetchSeasonWorks(token, seasonSlug(season), onWarning)) {
-      if (!byId.has(work.annictId)) byId.set(work.annictId, work)
-    }
-  }
-  return [...byId.values()]
+): Promise<ScheduleWork[]> {
+  const [year, name] = slug.split('-')
+  const season = { year: Number(year), index: ['winter', 'spring', 'summer', 'autumn'].indexOf(name) }
+  return fetchSeason({ token, queue: new RequestQueue(), onWarning }, season, { mode: { kind: 'full' } })
 }

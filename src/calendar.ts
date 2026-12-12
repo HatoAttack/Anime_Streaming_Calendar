@@ -1,4 +1,5 @@
-import type { Program, SeasonName, Work } from './types'
+import type { SeasonName } from './types'
+import type { ScheduleWork } from './schedule'
 import { matchService, type StreamingService } from './services'
 
 export interface CalendarEntry {
@@ -16,6 +17,10 @@ export interface CalendarEntry {
   isUpcoming: boolean
   // 作品が属するクール。カードの淡い色分けに使う
   season: 'winter' | 'spring' | 'summer' | 'autumn' | null
+  // registered: その日付に登録済みの予定 / estimated: 次回が未登録で、最後の予定から推定した枠
+  status: 'registered' | 'estimated'
+  // 推定枠の根拠にした最後の登録予定の日付。"9/24" 形式
+  estimatedFromLabel: string | null
 }
 
 export interface DayColumn {
@@ -30,18 +35,6 @@ const WEEKDAY_LABELS = ['日', '月', '火', '水', '木', '金', '土']
 const JST_OFFSET_MS = 9 * 60 * 60 * 1000
 const DAY_MS = 24 * 60 * 60 * 1000
 
-// UTC の ISO 文字列から日本時間の曜日と時刻を得る
-function jstInfo(iso: string): { weekday: number; minutes: number; time: string } {
-  const d = new Date(new Date(iso).getTime() + JST_OFFSET_MS)
-  const hours = d.getUTCHours()
-  const mins = d.getUTCMinutes()
-  return {
-    weekday: d.getUTCDay(),
-    minutes: hours * 60 + mins,
-    time: `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}`,
-  }
-}
-
 // 日本時間で「今日」の 0:00 をシフト座標(UTC の各フィールドが日本時間を表す)で返す
 function jstTodayMidnight(now: Date): number {
   const jstNow = new Date(now.getTime() + JST_OFFSET_MS)
@@ -50,167 +43,254 @@ function jstTodayMidnight(now: Date): number {
 
 // カレンダー 7 列それぞれの日本時間での年・月(1-12)。
 // 列の日付がどのクールに属するかを判定するのに使う(週がクールをまたぐ移行期用)。
-export function weekColumnMonths(now: Date = new Date()): { year: number; month: number }[] {
+// extraDays を指定すると、最後の列からさらにその日数先までの日付も含める。
+export function weekColumnMonths(now: Date = new Date(), extraDays = 0): { year: number; month: number }[] {
   const todayMidnight = jstTodayMidnight(now)
   const out: { year: number; month: number }[] = []
-  for (let offset = -1; offset <= 5; offset++) {
+  for (let offset = -1; offset <= 5 + extraDays; offset++) {
     const d = new Date(todayMidnight + offset * DAY_MS)
     out.push({ year: d.getUTCFullYear(), month: d.getUTCMonth() + 1 })
   }
   return out
 }
 
-// 昨日の曜日を先頭にした 7 日分のカレンダーを組み立てる。
-// 各作品×配信サービスについて最新の登録予定の曜日・時刻を代表枠に採用する。
-// restrictToAiring が true のとき、初配信前と最後の登録予定から14日以上
-// 経ったサービスは除外する。未登録の次回予定がある場合のため猶予を設ける。
-// 過去・未来クールのプレビューには初回前の判定を適用しない。
-export function buildWeek(
-  works: Work[],
-  enabledServiceKeys: ReadonlySet<string> | null = null,
-  now: Date = new Date(),
-  restrictToAiring = true,
-): DayColumn[] {
-  const { days, columnEndByWeekday } = createWeekColumns(now)
-  for (const work of works) {
-    if (work.media !== 'TV' && work.media !== 'WEB') continue
-    const programs = collectServicePrograms(work.programs, enabledServiceKeys)
-    for (const { weekday, entry } of entriesForWork(work, programs, now, columnEndByWeekday, restrictToAiring)) {
-      days.find((day) => day.weekday === weekday)?.entries.push(entry)
-    }
-  }
-
-  for (const day of days) {
-    day.entries.sort((a, b) => a.minutes - b.minutes || a.title.localeCompare(b.title, 'ja'))
-  }
-
-  return days
+// 表示中の 7 日間の範囲(実時刻の UTC ミリ秒、終端は含まない)
+export function weekRange(now: Date = new Date()): { start: number; end: number } {
+  const todayMidnight = jstTodayMidnight(now) - JST_OFFSET_MS
+  return { start: todayMidnight - DAY_MS, end: todayMidnight + 6 * DAY_MS }
 }
 
-interface ServiceProgram {
+interface Column {
+  day: DayColumn
+  // シフト座標(UTC の各フィールドが日本時間を表す)での列の開始・終了
+  start: number
+  end: number
+}
+
+interface ServicePlan {
   service: StreamingService
-  startedAt: string
+  id: number
+  // シフト座標の開始時刻
+  start: number
+}
+
+interface Occurrence {
+  service: StreamingService
+  column: number
+  start: number
+  status: CalendarEntry['status']
+  estimatedFrom: number | null
 }
 
 interface Slot {
+  column: number
   weekday: number
   minutes: number
   endMinutes: number
   time: string
+  status: CalendarEntry['status']
+  estimatedFrom: number | null
   services: StreamingService[]
 }
 
 const SIMULCAST_TOLERANCE_MINUTES = 30
+// 最後の登録予定からこの期間は、未登録の次回を推定枠として表示する
 const STALE_PROGRAM_GRACE_MS = 14 * DAY_MS
+const WEEK_MS = 7 * DAY_MS
 
-function createWeekColumns(now: Date): {
-  days: DayColumn[]
-  columnEndByWeekday: Map<number, number>
-} {
-  const todayUtcMidnight = jstTodayMidnight(now)
-  const days: DayColumn[] = []
-  const columnEndByWeekday = new Map<number, number>()
+function createColumns(now: Date): Column[] {
+  const todayMidnight = jstTodayMidnight(now)
+  const columns: Column[] = []
   for (let offset = -1; offset <= 5; offset++) {
-    const d = new Date(todayUtcMidnight + offset * DAY_MS)
-    days.push({
-      weekday: d.getUTCDay(),
-      weekdayLabel: WEEKDAY_LABELS[d.getUTCDay()],
-      dateLabel: `${d.getUTCMonth() + 1}/${d.getUTCDate()}`,
-      isToday: offset === 0,
-      entries: [],
+    const start = todayMidnight + offset * DAY_MS
+    const d = new Date(start)
+    columns.push({
+      day: {
+        weekday: d.getUTCDay(),
+        weekdayLabel: WEEKDAY_LABELS[d.getUTCDay()],
+        dateLabel: dateLabel(start),
+        isToday: offset === 0,
+        entries: [],
+      },
+      start,
+      end: start + DAY_MS,
     })
-    columnEndByWeekday.set(d.getUTCDay(), todayUtcMidnight + (offset + 1) * DAY_MS)
   }
-  return { days, columnEndByWeekday }
+  return columns
 }
 
-function firstStarts(programs: ServiceProgram[]): Map<string, number> {
-  // Program.episode が欠ける予定もあるため、最古の登録予定を初回の推定値とする。
-  const byService = new Map<string, number>()
-  for (const p of programs) {
-    const startedAt = new Date(p.startedAt).getTime() + JST_OFFSET_MS
-    const first = byService.get(p.service.key)
-    if (first === undefined || startedAt < first) byService.set(p.service.key, startedAt)
-  }
-  return byService
+function dateLabel(shifted: number): string {
+  const d = new Date(shifted)
+  return `${d.getUTCMonth() + 1}/${d.getUTCDate()}`
 }
 
-function lastStarts(programs: ServiceProgram[]): Map<string, number> {
-  const byService = new Map<string, number>()
-  for (const p of programs) {
-    const startedAt = new Date(p.startedAt).getTime() + JST_OFFSET_MS
-    const last = byService.get(p.service.key)
-    if (last === undefined || startedAt > last) byService.set(p.service.key, startedAt)
-  }
-  return byService
+function minutesOfDay(shifted: number): number {
+  const d = new Date(shifted)
+  return d.getUTCHours() * 60 + d.getUTCMinutes()
 }
 
 function formatMinutes(minutes: number): string {
   return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`
 }
 
-function groupSlots(
-  programs: ServiceProgram[],
-  firstStartByService: ReadonlyMap<string, number>,
-  lastStartByService: ReadonlyMap<string, number>,
-  columnEndByWeekday: ReadonlyMap<number, number>,
-  restrictToAiring: boolean,
-  nowShifted: number,
-): Map<string, Slot> {
-  const latestByService = new Map<string, ServiceProgram>()
-  for (const program of programs) {
-    const current = latestByService.get(program.service.key)
-    if (!current || program.startedAt > current.startedAt) latestByService.set(program.service.key, program)
-  }
-
-  const bySlot = new Map<string, Slot>()
-  const representatives = [...latestByService.values()]
-    .map(({ service, startedAt }) => ({ service, ...jstInfo(startedAt) }))
-    .sort((a, b) => a.weekday - b.weekday || a.minutes - b.minutes)
-  for (const { service, weekday, minutes, time } of representatives) {
-    const firstStart = firstStartByService.get(service.key)
-    const lastStart = lastStartByService.get(service.key)
-    const columnEnd = columnEndByWeekday.get(weekday)
-    if (restrictToAiring && firstStart !== undefined && columnEnd !== undefined && firstStart >= columnEnd) continue
-    if (restrictToAiring && lastStart !== undefined && nowShifted - lastStart >= STALE_PROGRAM_GRACE_MS) continue
-    // 分単位で分割すると数分差の同時配信まで別カードになる。最初の時刻から
-    // 30分以内だけまとめ、カードには時刻の幅を明示する。
-    const slot = [...bySlot.values()].find((entry) =>
-      entry.weekday === weekday && minutes >= entry.minutes && minutes - entry.minutes <= SIMULCAST_TOLERANCE_MINUTES,
-    )
-    if (slot) {
-      slot.services.push(service)
-      slot.endMinutes = Math.max(slot.endMinutes, minutes)
-      slot.time = slot.endMinutes === slot.minutes ? time : `${formatMinutes(slot.minutes)}–${formatMinutes(slot.endMinutes)}`
-    } else {
-      bySlot.set(`${weekday}:${minutes}`, { weekday, minutes, endMinutes: minutes, time, services: [service] })
+// 昨日を先頭にした 7 日分のカレンダーを組み立てる。
+// restrictToAiring が true(今クール表示)のときは、各列の日付に登録済みの予定を
+// 実際の日時で表示する。次回が未登録のサービスは、最後の予定から 14 日以内に限り
+// 同じ曜日・時刻に推定枠を出す。最終話まで登録済みで今後の予定がない作品は推定しない。
+// false(他クールのプレビュー)では、サービスごとの最新の予定の曜日・時刻で全作品を並べる。
+export function buildWeek(
+  works: readonly ScheduleWork[],
+  enabledServiceKeys: ReadonlySet<string> | null = null,
+  now: Date = new Date(),
+  restrictToAiring = true,
+): DayColumn[] {
+  const columns = createColumns(now)
+  for (const work of works) {
+    if (work.media !== 'TV' && work.media !== 'WEB') continue
+    const plans = servicePlans(work, enabledServiceKeys)
+    if (plans.length === 0) continue
+    const occurrences = restrictToAiring
+      ? airingOccurrences(work, plans, columns, now)
+      : previewOccurrences(plans, columns)
+    for (const { column, entry } of entriesForWork(work, plans, occurrences, columns, now)) {
+      columns[column].day.entries.push(entry)
     }
   }
-  return bySlot
+
+  const days = columns.map((column) => column.day)
+  for (const day of days) {
+    day.entries.sort((a, b) => a.minutes - b.minutes || a.title.localeCompare(b.title, 'ja'))
+  }
+  return days
+}
+
+function servicePlans(work: ScheduleWork, enabledServiceKeys: ReadonlySet<string> | null): ServicePlan[] {
+  const result: ServicePlan[] = []
+  for (const plan of work.programs) {
+    const service = matchService(plan.channelName)
+    if (!service) continue
+    if (enabledServiceKeys && !enabledServiceKeys.has(service.key)) continue
+    result.push({ service, id: plan.id, start: new Date(plan.startedAt).getTime() + JST_OFFSET_MS })
+  }
+  return result.sort((a, b) => a.start - b.start)
+}
+
+function plansByService(plans: readonly ServicePlan[]): Map<string, ServicePlan[]> {
+  const byService = new Map<string, ServicePlan[]>()
+  for (const plan of plans) {
+    const list = byService.get(plan.service.key) ?? []
+    list.push(plan)
+    byService.set(plan.service.key, list)
+  }
+  return byService
+}
+
+// 最終話の予定が登録済みで、全チャンネルで今後の予定がない(=配信を終えた)か
+function hasEnded(work: ScheduleWork, last: ServicePlan, now: Date): boolean {
+  if (!work.finalProgramIds?.includes(last.id)) return false
+  return work.latestProgramAt !== null && new Date(work.latestProgramAt).getTime() <= now.getTime()
+}
+
+function airingOccurrences(
+  work: ScheduleWork,
+  plans: readonly ServicePlan[],
+  columns: readonly Column[],
+  now: Date,
+): Occurrence[] {
+  const nowShifted = now.getTime() + JST_OFFSET_MS
+  const occurrences: Occurrence[] = []
+  for (const list of plansByService(plans).values()) {
+    const last = list[list.length - 1]
+    const ended = hasEnded(work, last, now)
+    for (const [index, column] of columns.entries()) {
+      const registered = list.filter((plan) => plan.start >= column.start && plan.start < column.end)
+      for (const plan of registered) {
+        occurrences.push({ service: plan.service, column: index, start: plan.start, status: 'registered', estimatedFrom: null })
+      }
+      // 推定は最後に登録された予定より後の日付にだけ出す。今週が未登録でも
+      // 来週以降が登録済み(休止など)なら推定しない。
+      if (registered.length > 0 || last.start >= column.start || ended) continue
+      if (nowShifted - last.start >= STALE_PROGRAM_GRACE_MS) continue
+      for (let weeks = 1; weeks * WEEK_MS <= STALE_PROGRAM_GRACE_MS; weeks++) {
+        const candidate = last.start + weeks * WEEK_MS
+        if (candidate >= column.start && candidate < column.end) {
+          occurrences.push({ service: last.service, column: index, start: candidate, status: 'estimated', estimatedFrom: last.start })
+        }
+      }
+    }
+  }
+  return occurrences
+}
+
+// 他クールのプレビュー: サービスごとの最新の予定の曜日・時刻を、同じ曜日の列に置く
+function previewOccurrences(plans: readonly ServicePlan[], columns: readonly Column[]): Occurrence[] {
+  const occurrences: Occurrence[] = []
+  for (const list of plansByService(plans).values()) {
+    const latest = list[list.length - 1]
+    const weekday = new Date(latest.start).getUTCDay()
+    const column = columns.findIndex((c) => c.day.weekday === weekday)
+    const start = columns[column].start + minutesOfDay(latest.start) * 60 * 1000
+    occurrences.push({ service: latest.service, column, start, status: 'registered', estimatedFrom: null })
+  }
+  return occurrences
+}
+
+// 同じ列・同じ状態で、最初の時刻から 30 分以内の配信を 1 枚のカードにまとめる
+function groupSlots(occurrences: readonly Occurrence[], columns: readonly Column[]): Slot[] {
+  const slots: Slot[] = []
+  const sorted = [...occurrences].sort((a, b) => a.column - b.column || a.start - b.start)
+  for (const occurrence of sorted) {
+    const minutes = minutesOfDay(occurrence.start)
+    const slot = slots.find((s) =>
+      s.column === occurrence.column && s.status === occurrence.status &&
+      minutes >= s.minutes && minutes - s.minutes <= SIMULCAST_TOLERANCE_MINUTES,
+    )
+    if (slot) {
+      if (!slot.services.some((service) => service.key === occurrence.service.key)) slot.services.push(occurrence.service)
+      slot.endMinutes = Math.max(slot.endMinutes, minutes)
+      slot.time = slot.endMinutes === slot.minutes
+        ? formatMinutes(slot.minutes)
+        : `${formatMinutes(slot.minutes)}–${formatMinutes(slot.endMinutes)}`
+      if (occurrence.estimatedFrom !== null) {
+        slot.estimatedFrom = Math.max(slot.estimatedFrom ?? 0, occurrence.estimatedFrom)
+      }
+    } else {
+      slots.push({
+        column: occurrence.column,
+        weekday: columns[occurrence.column].day.weekday,
+        minutes,
+        endMinutes: minutes,
+        time: formatMinutes(minutes),
+        status: occurrence.status,
+        estimatedFrom: occurrence.estimatedFrom,
+        services: [occurrence.service],
+      })
+    }
+  }
+  return slots
 }
 
 function entriesForWork(
-  work: Work,
-  programs: ServiceProgram[],
+  work: ScheduleWork,
+  plans: readonly ServicePlan[],
+  occurrences: readonly Occurrence[],
+  columns: readonly Column[],
   now: Date,
-  columnEndByWeekday: ReadonlyMap<number, number>,
-  restrictToAiring: boolean,
-): { weekday: number; entry: CalendarEntry }[] {
-  if (programs.length === 0) return []
-  const firstStartByService = firstStarts(programs)
-  const lastStartByService = lastStarts(programs)
+): { column: number; entry: CalendarEntry }[] {
+  if (occurrences.length === 0) return []
+  // Program.episode が欠ける予定もあるため、最古の登録予定を初回の推定値とする。
+  const firstStartByService = new Map<string, number>()
+  for (const plan of plans) {
+    if (!firstStartByService.has(plan.service.key)) firstStartByService.set(plan.service.key, plan.start)
+  }
   const premiereMs = Math.min(...firstStartByService.values())
-  const premiereDate = new Date(premiereMs)
-  const premiereLabel = `${premiereDate.getUTCMonth() + 1}/${premiereDate.getUTCDate()}`
+  const premiereLabel = dateLabel(premiereMs)
   const isUpcoming = premiereMs > now.getTime() + JST_OFFSET_MS
-  const season = workSeason(work.seasonName, premiereDate)
-  const bySlot = groupSlots(
-    programs, firstStartByService, lastStartByService,
-    columnEndByWeekday, restrictToAiring, now.getTime() + JST_OFFSET_MS,
-  )
-  const fastestSlot = pickFastestSlot(bySlot, firstStartByService)
-  return [...bySlot].map(([key, slot]) => ({
-    weekday: slot.weekday,
+  const season = workSeason(work.seasonName, new Date(premiereMs))
+  const slots = groupSlots(occurrences, columns)
+  const fastest = pickFastestSlots(slots, firstStartByService)
+  return slots.map((slot, index) => ({
+    column: slot.column,
     entry: {
       workId: work.annictId,
       title: work.title,
@@ -218,10 +298,12 @@ function entriesForWork(
       time: slot.time,
       minutes: slot.minutes,
       services: slot.services,
-      isLate: fastestSlot !== null && key !== fastestSlot,
+      isLate: fastest.size > 0 && !fastest.has(index),
       premiereLabel,
       isUpcoming,
       season,
+      status: slot.status,
+      estimatedFromLabel: slot.estimatedFrom === null ? null : dateLabel(slot.estimatedFrom),
     },
   }))
 }
@@ -245,42 +327,34 @@ function workSeason(
   return order[Math.floor(premiereDate.getUTCMonth() / 3)]
 }
 
-// 配信ノード列から、非再放送・対象サービスの配信予定を集める
-function collectServicePrograms(
-  connection: { nodes: (Program | null)[] } | null,
-  enabledServiceKeys: ReadonlySet<string> | null,
-): ServiceProgram[] {
-  const result: ServiceProgram[] = []
-  for (const program of connection?.nodes ?? []) {
-    if (!program || program.rebroadcast) continue
-    const service = matchService(program.channel.name)
-    if (!service) continue
-    if (enabledServiceKeys && !enabledServiceKeys.has(service.key)) continue
-    result.push({ service, startedAt: program.startedAt })
-  }
-  return result
-}
-
-// 最古の配信時刻で比較する。曜日順や 00:00 をまたぐ時刻順には依存させない。
-function pickFastestSlot(
-  bySlot: Map<string, Slot>,
+// 初回配信が最も早いサービスを最速とし、そのサービスが入る各列で表示時刻が
+// 最も早い枠を最速枠にする(それ以外が遅れ配信)。曜日順や 00:00 をまたぐ
+// 時刻順には依存させない。同じ列なのに遅い 1 サービスだけ残るのも防ぐ。
+function pickFastestSlots(
+  slots: readonly Slot[],
   firstStartByService: ReadonlyMap<string, number>,
-): string | null {
-  let fastest: { key: string; startedAt: number; weekday: number } | null = null
-  for (const [key, info] of bySlot) {
-    for (const service of info.services) {
+): Set<number> {
+  let fastestKey: string | null = null
+  let fastestStart = Infinity
+  for (const slot of slots) {
+    for (const service of slot.services) {
       const startedAt = firstStartByService.get(service.key)
-      if (startedAt !== undefined && (!fastest || startedAt < fastest.startedAt)) {
-        fastest = { key, startedAt, weekday: info.weekday }
+      if (startedAt !== undefined && startedAt < fastestStart) {
+        fastestStart = startedAt
+        fastestKey = service.key
       }
     }
   }
-  if (!fastest) return null
-  // 初回に最速だったサービスの曜日を維持し、その曜日内では表示時刻が
-  // 最も早い枠を残す。曜日が同じなのに遅い1サービスだけ残るのを防ぐ。
-  let earliest = fastest.key
-  for (const [key, slot] of bySlot) {
-    if (slot.weekday === fastest.weekday && slot.minutes < bySlot.get(earliest)!.minutes) earliest = key
+  const result = new Set<number>()
+  if (fastestKey === null) return result
+  const columns = new Set(slots.filter((slot) => slot.services.some((s) => s.key === fastestKey)).map((slot) => slot.column))
+  for (const column of columns) {
+    let earliest = -1
+    for (const [index, slot] of slots.entries()) {
+      if (slot.column !== column) continue
+      if (earliest < 0 || slot.minutes < slots[earliest].minutes) earliest = index
+    }
+    result.add(earliest)
   }
-  return earliest
+  return result
 }

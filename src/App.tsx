@@ -1,17 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   addSeasons,
-  fetchWorksForSeasons,
   getCurrentSeason,
   sameSeason,
   seasonLabel,
-  seasonsForWeek,
-  seasonsLabel,
-  type Season,
 } from './api'
+import { createIndexedDbCache } from './cache'
 import { buildWeek, type CalendarEntry, type DayColumn } from './calendar'
+import { CACHE_MAX_AGE_MS, loadSources, mergeSourceWorks, planSources, type SourceState } from './loader'
+import type { ScheduleWork } from './schedule'
 import { faviconUrl, SERVICES, serviceSearchUrl } from './services'
-import type { Work } from './types'
+import type { Season } from './api'
 
 const TOKEN_STORAGE_KEY = 'annict_token'
 const HIDDEN_STORAGE_KEY = 'hidden_work_ids'
@@ -93,6 +92,12 @@ function loadEnabledServiceKeys(): string[] {
   } catch {
     return allKeys
   }
+}
+
+function formatFetchedAt(iso: string): string {
+  const d = new Date(new Date(iso).getTime() + JST_OFFSET_MS)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getUTCMonth() + 1}/${d.getUTCDate()} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`
 }
 
 function TokenSetup({ onSave }: { onSave: (token: string) => void }) {
@@ -198,7 +203,7 @@ function EntryCard({
   // クリックで展開すると favicon 付きの通常カードになる
   if (entry.isLate && !expanded && !isFavorite) {
     return (
-      <article className={`entry late collapsed${seasonClass}`}>
+      <article className={`entry late collapsed${entry.status === 'estimated' ? ' estimated' : ''}${seasonClass}`}>
         <button
           className="expand-row"
           title="展開して配信サービスを表示"
@@ -207,6 +212,7 @@ function EntryCard({
         >
           <span className="chevron">▸</span>
           <span className="time">{entry.time}</span>
+          {entry.status === 'estimated' && <span className="estimated-badge">推定</span>}
           <span className="collapsed-title">{entry.title}</span>
         </button>
         <FavButton
@@ -220,7 +226,7 @@ function EntryCard({
 
   return (
     <article
-      className={`entry${entry.isLate ? ' late' : ''}${isFavorite ? ' favorite' : ''}${seasonClass}`}
+      className={`entry${entry.isLate ? ' late' : ''}${isFavorite ? ' favorite' : ''}${entry.status === 'estimated' ? ' estimated' : ''}${seasonClass}`}
     >
       <div className="entry-meta">
         <FavButton
@@ -239,6 +245,14 @@ function EntryCard({
           </button>
         )}
         <span className="time">{entry.time}</span>
+        {entry.status === 'estimated' && (
+          <span
+            className="estimated-badge"
+            title={`次回の配信予定が Annict に未登録です。最後の登録(${entry.estimatedFromLabel})と同じ曜日・時刻から推定しています`}
+          >
+            推定
+          </span>
+        )}
         {entry.isUpcoming && entry.premiereLabel && (
           <span className="premiere-badge" title={`登録済み予定から推定した配信開始日: ${entry.premiereLabel}`}>
             開始目安 {entry.premiereLabel}
@@ -335,7 +349,7 @@ function Calendar({
               {entries.length === 0 && <p className="empty">配信なし</p>}
               {entries.map((entry) => (
                 <EntryCard
-                  key={`${entry.workId}-${entry.minutes}`}
+                  key={`${entry.workId}-${entry.status}-${entry.minutes}`}
                   entry={entry}
                   isFavorite={favorites.has(entry.workId)}
                   onToggleFavorite={onToggleFavorite}
@@ -417,7 +431,7 @@ function MobileCalendar({
           {entries.length === 0 && <p className="empty">配信なし</p>}
           {entries.map((entry) => (
             <EntryCard
-              key={`${entry.workId}-${entry.minutes}`}
+              key={`${entry.workId}-${entry.status}-${entry.minutes}`}
               entry={entry}
               isFavorite={favorites.has(entry.workId)}
               onToggleFavorite={onToggleFavorite}
@@ -473,7 +487,7 @@ function HiddenPanel({
   onRestore,
   onRestoreAll,
 }: {
-  hiddenWorks: Work[]
+  hiddenWorks: ScheduleWork[]
   onRestore: (workId: number) => void
   onRestoreAll: () => void
 }) {
@@ -504,10 +518,7 @@ function HiddenPanel({
 export default function App() {
   const now = useJstNow()
   const [token, setToken] = useState(loadToken)
-  const [works, setWorks] = useState<Work[] | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [warning, setWarning] = useState(false)
+  const [sourceStates, setSourceStates] = useState<SourceState[] | null>(null)
   const [hiddenIds, setHiddenIds] = useState<number[]>(() => loadIdList(HIDDEN_STORAGE_KEY))
   const [showHiddenPanel, setShowHiddenPanel] = useState(false)
   const [favoriteIds, setFavoriteIds] = useState<number[]>(() => loadIdList(FAVORITE_STORAGE_KEY))
@@ -522,31 +533,52 @@ export default function App() {
   const season = selectedSeason ?? currentSeason
   const isCurrentSeason = selectedSeason === null || sameSeason(season, currentSeason)
 
-  // 今クール表示のときは、カレンダーの列が入るクールをすべて読み込む。
-  // クールの変わり目の週は夏と秋の 2 つになり、列の日付どおりに混在表示できる。
+  // 今クール表示のときは、列の日付と 14 日先までにかかるクールを読み込み、
+  // 前クールからは配信が続いている作品だけを引き継ぐ。
   // ◀ ▶ で明示的にクールを選んでいるときは、そのクールだけを見せる。
-  const seasonsToLoad = useMemo(
-    () => (isCurrentSeason ? seasonsForWeek(now) : [season]),
+  const sources = useMemo(
+    () => planSources(now, isCurrentSeason ? null : season),
     [isCurrentSeason, season, now],
   )
+  const cache = useMemo(() => createIndexedDbCache(), [])
+  const loadController = useRef<AbortController | null>(null)
 
-  const load = useCallback(async (accessToken: string) => {
-    setLoading(true)
-    setError(null)
-    setWarning(false)
-    try {
-      setWorks(await fetchWorksForSeasons(accessToken, seasonsToLoad, () => setWarning(true)))
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-      setWorks(null)
-    } finally {
-      setLoading(false)
-    }
-  }, [seasonsToLoad])
+  const load = useCallback(async (accessToken: string, force = false) => {
+    // 古い読み込みの応答で新しい結果を上書きしないよう、前の読み込みを止める
+    loadController.current?.abort()
+    const controller = new AbortController()
+    loadController.current = controller
+    setSourceStates(sources.map((source) => ({
+      source, works: [], fetchedAt: null, loading: true, partial: false, error: null,
+    })))
+    await loadSources(sources, {
+      token: accessToken,
+      cache,
+      now,
+      signal: controller.signal,
+      // 再読み込みボタンでは保存済みの結果が新しくても取得し直す
+      maxAgeMs: force ? undefined : CACHE_MAX_AGE_MS,
+      onUpdate: (states) => {
+        if (loadController.current === controller) setSourceStates(states)
+      },
+    })
+  }, [sources, cache, now])
 
   useEffect(() => {
     if (token) void load(token)
+    return () => loadController.current?.abort()
   }, [token, load])
+
+  const works = useMemo(() => (sourceStates ? mergeSourceWorks(sourceStates) : null), [sourceStates])
+  const loading = sourceStates?.some((state) => state.loading) ?? false
+  const failedSources = sourceStates?.filter((state) => state.error) ?? []
+  const authError = failedSources.find((state) => state.error?.startsWith('認証に失敗'))?.error ?? null
+  const partialSources = sourceStates?.filter((state) => state.partial && !state.error && !state.loading) ?? []
+  const lastFetchedAt = sourceStates
+    ?.map((state) => state.fetchedAt)
+    .filter((v): v is string => v !== null)
+    .sort()[0] ?? null
+  const hasData = (works?.length ?? 0) > 0 || (sourceStates !== null && !loading)
 
   const saveToken = (value: string) => {
     localStorage.setItem(TOKEN_STORAGE_KEY, value)
@@ -556,9 +588,8 @@ export default function App() {
   const clearToken = () => {
     localStorage.removeItem(TOKEN_STORAGE_KEY)
     setToken('')
-    setWorks(null)
-    setError(null)
-    setWarning(false)
+    loadController.current?.abort()
+    setSourceStates(null)
   }
 
   const updateHiddenIds = (ids: number[]) => {
@@ -607,7 +638,7 @@ export default function App() {
 
   const days = useMemo(
     () =>
-      works
+      works && hasData
         ? buildWeek(
             works.filter((w) => !hiddenIds.includes(w.annictId)),
             new Set(enabledKeys),
@@ -617,7 +648,7 @@ export default function App() {
             isCurrentSeason,
           )
         : null,
-    [works, hiddenIds, enabledKeys, isCurrentSeason, now],
+    [works, hasData, hiddenIds, enabledKeys, isCurrentSeason, now],
   )
   const shownCount = useMemo(
     () => (days ? new Set(days.flatMap((d) => d.entries.map((e) => e.workId))).size : 0),
@@ -645,7 +676,6 @@ export default function App() {
               className="secondary season-arrow"
               title="前のクール"
               onClick={() => setSelectedSeason(addSeasons(season, -1))}
-              disabled={loading}
             >
               ◀
             </button>
@@ -653,7 +683,7 @@ export default function App() {
                 隣のクールはカードの色分けで分かるので、ここには並べない */}
             <span
               className="season"
-              title={seasonsToLoad.length > 1 ? `${seasonsLabel(seasonsToLoad)}を表示中` : undefined}
+              title={`${sources.map((source) => source.label).join('・')}を表示中`}
             >
               {seasonLabel(season)}
             </span>
@@ -661,12 +691,11 @@ export default function App() {
               className="secondary season-arrow"
               title="次のクール"
               onClick={() => setSelectedSeason(addSeasons(season, 1))}
-              disabled={loading}
             >
               ▶
             </button>
             {!isCurrentSeason && (
-              <button className="secondary" onClick={() => setSelectedSeason(null)} disabled={loading}>
+              <button className="secondary" onClick={() => setSelectedSeason(null)}>
                 今クールへ
               </button>
             )}
@@ -707,7 +736,7 @@ export default function App() {
             >
               非表示リスト({hiddenIds.length})
             </button>
-            <button onClick={() => void load(token)} disabled={loading}>再読み込み</button>
+            <button onClick={() => void load(token, true)} disabled={loading}>再読み込み</button>
             <button className="secondary" onClick={clearToken}>トークン変更</button>
             </>
           )}
@@ -726,17 +755,31 @@ export default function App() {
       {token && showHiddenPanel && (
         <HiddenPanel hiddenWorks={hiddenWorks} onRestore={restoreWork} onRestoreAll={restoreAll} />
       )}
-      {token && loading && <p className="status">Annict から取得中…</p>}
-      {token && warning && !loading && !error && (
-        <p className="status" role="status">Annict の一部の配信予定を取得できませんでした。表示内容に欠けがある可能性があります。</p>
+      {token && loading && (
+        <p className="status" role="status">
+          {works && works.length > 0 ? 'Annict から更新中…(表示中の番組表は取得済みの分です)' : 'Annict から取得中…'}
+        </p>
       )}
-      {token && error && (
+      {token && !loading && lastFetchedAt && (
+        <p className="status updated">最終更新 {formatFetchedAt(lastFetchedAt)}</p>
+      )}
+      {token && partialSources.length > 0 && (
+        <p className="status" role="status">
+          {partialSources.map((state) => state.source.label).join('・')}の一部の配信予定を取得できませんでした。表示内容に欠けがある可能性があります。
+        </p>
+      )}
+      {token && failedSources.length > 0 && (
         <div className="error">
-          <p>{error}</p>
-          <button onClick={() => void load(token)}>再試行</button>
+          <p>
+            {authError ?? `${failedSources.map((state) => state.source.label).join('・')}を取得できませんでした(${failedSources[0].error})。`}
+            {!authError && (failedSources.some((state) => state.works.length > 0)
+              ? '前回までに取得できた分を表示しています。'
+              : 'この分は番組表に含まれていません。')}
+          </p>
+          <button onClick={() => void load(token, true)} disabled={loading}>再試行</button>
         </div>
       )}
-      {token && !loading && !error && days && (
+      {token && days && (
         isMobile ? (
           <MobileCalendar
             days={days}
