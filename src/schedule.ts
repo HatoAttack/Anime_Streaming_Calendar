@@ -9,6 +9,8 @@ export interface SchedulePlan {
   id: number
   startedAt: string
   channelName: string
+  // Annict の Episode.annictId。話数が未登録の予定では null
+  episodeId?: number | null
 }
 
 export interface ScheduleWork {
@@ -42,7 +44,12 @@ export function streamingPlans(nodes: readonly (Program | null)[]): SchedulePlan
     if (!matchService(program.channel.name)) continue
     // テスト用の古い形式など annictId がない予定は、日時とチャンネルで区別する
     const id = program.annictId ?? fallbackId--
-    byId.set(id, { id, startedAt: program.startedAt, channelName: program.channel.name })
+    byId.set(id, {
+      id,
+      startedAt: program.startedAt,
+      channelName: program.channel.name,
+      episodeId: program.episode?.annictId ?? null,
+    })
   }
   return sortPlans([...byId.values()])
 }

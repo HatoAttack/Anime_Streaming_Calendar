@@ -7,8 +7,11 @@ const now = new Date('2026-09-28T03:00:00Z')
 
 let nextProgramId = 1
 
-function program(startedAt: string, name: string): Program {
-  return { annictId: nextProgramId++, startedAt, rebroadcast: false, channel: { annictId: 1, name } }
+function program(startedAt: string, name: string, episodeId?: number): Program {
+  return {
+    annictId: nextProgramId++, startedAt, rebroadcast: false, channel: { annictId: 1, name },
+    episode: episodeId === undefined ? null : { annictId: episodeId },
+  }
 }
 
 function work(programs: Program[], overrides: Partial<ScheduleWork> = {}): ScheduleWork {
@@ -123,6 +126,46 @@ describe('buildWeek', () => {
     const entries = (finalProgramIds: number[]) =>
       buildWeek([work([first, repeat], { finalProgramIds })], null, now).flatMap((day) => day.entries)
     expect(entries([])).toHaveLength(1)
+    expect(entries([repeat.annictId!])).toHaveLength(0)
+  })
+
+  it.each([
+    ['known', [11, 11, 12]],
+    ['unknown', [undefined, undefined, undefined]],
+  ])('keeps a following episode after merging a repeat (%s episodes)', (_, [a, b, c]) => {
+    const days = buildWeek([work([
+      program('2026-09-29T14:30:00Z', 'ABEMAビデオ', a),
+      program('2026-09-29T15:00:00Z', 'ABEMAアニメ', b),
+      program('2026-09-29T16:00:00Z', 'ABEMAアニメ', c),
+    ])], null, now)
+    expect(days.flatMap((day) => day.entries.map((entry) => [day.dateLabel, entry.time]))).toEqual([
+      ['9/29', '23:30'], ['9/30', '01:00'],
+    ])
+  })
+
+  it('does not merge airings known to be different episodes', () => {
+    const days = buildWeek([work([
+      program('2026-09-29T14:30:00Z', 'ABEMAビデオ', 11),
+      program('2026-09-29T16:00:00Z', 'ABEMAアニメ', 12),
+    ])], null, now)
+    expect(days.flatMap((day) => day.entries.map((entry) => [day.dateLabel, entry.time]))).toEqual([
+      ['9/29', '23:30'], ['9/30', '01:00'],
+    ])
+  })
+
+  it.each([
+    ['known', [11, 12, 12]],
+    ['unknown', [undefined, undefined, undefined]],
+  ])('does not estimate after a final repeated behind consecutive episodes (%s episodes)', (_, [a, b, c]) => {
+    const repeat = program('2026-09-22T14:00:00Z', 'ABEMAアニメ', c)
+    const programs = [
+      program('2026-09-22T12:00:00Z', 'ABEMAビデオ', a),
+      program('2026-09-22T13:00:00Z', 'ABEMAビデオ', b),
+      repeat,
+    ]
+    const entries = (finalProgramIds: number[]) =>
+      buildWeek([work(programs, { finalProgramIds })], null, now).flatMap((day) => day.entries)
+    expect(entries([]).map((entry) => entry.time)).toEqual(['22:00'])
     expect(entries([repeat.annictId!])).toHaveLength(0)
   })
 })
