@@ -94,4 +94,35 @@ describe('buildWeek', () => {
     const later = buildWeek([work([program('2026-10-09T12:00:00Z', 'Netflix')])], null, now)
     expect(later.flatMap((day) => day.entries)).toHaveLength(0)
   })
+
+  it('keeps only the earlier airing when channels of one service repeat an episode across midnight', () => {
+    const days = buildWeek([work([
+      program('2026-09-29T14:30:00Z', 'ABEMAビデオ'),
+      program('2026-09-29T14:30:00Z', 'Prime Video'),
+      program('2026-09-29T15:00:00Z', 'ABEMAアニメ'),
+    ])], null, now)
+    expect(days.flatMap((day) => day.entries.map((entry) => [day.dateLabel, entry.time, entry.services.map((s) => s.key)]))).toEqual([
+      ['9/29', '23:30', ['abema', 'prime-video']],
+    ])
+  })
+
+  it('keeps consecutive episodes on one channel and airings more than a day apart', () => {
+    const days = buildWeek([work([
+      program('2026-09-29T12:00:00Z', 'ABEMAアニメ'),
+      program('2026-09-29T13:00:00Z', 'ABEMAアニメ'),
+      program('2026-09-30T14:00:00Z', 'ABEMAビデオ'),
+    ])], null, now)
+    expect(days.flatMap((day) => day.entries.map((entry) => [day.dateLabel, entry.time]))).toEqual([
+      ['9/29', '21:00'], ['9/29', '22:00'], ['9/30', '23:00'],
+    ])
+  })
+
+  it('does not estimate another week when the merged later airing is the confirmed final', () => {
+    const first = program('2026-09-22T14:30:00Z', 'ABEMAビデオ')
+    const repeat = program('2026-09-22T15:00:00Z', 'ABEMAアニメ')
+    const entries = (finalProgramIds: number[]) =>
+      buildWeek([work([first, repeat], { finalProgramIds })], null, now).flatMap((day) => day.entries)
+    expect(entries([])).toHaveLength(1)
+    expect(entries([repeat.annictId!])).toHaveLength(0)
+  })
 })

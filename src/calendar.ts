@@ -69,7 +69,9 @@ interface Column {
 
 interface ServicePlan {
   service: StreamingService
-  id: number
+  channelName: string
+  // この予定と、ここにまとめた別チャンネルの予定の ID
+  ids: number[]
   // シフト座標の開始時刻
   start: number
 }
@@ -97,6 +99,8 @@ const SIMULCAST_TOLERANCE_MINUTES = 30
 // 最後の登録予定からこの期間は、未登録の次回を推定枠として表示する
 const STALE_PROGRAM_GRACE_MS = 14 * DAY_MS
 const WEEK_MS = 7 * DAY_MS
+// 同じサービスの別チャンネルがこの時間内に続けて配信したら、同じ回の再配信とみなす
+const CHANNEL_REPEAT_MS = DAY_MS
 
 function createColumns(now: Date): Column[] {
   const todayMidnight = jstTodayMidnight(now)
@@ -170,9 +174,31 @@ function servicePlans(work: ScheduleWork, enabledServiceKeys: ReadonlySet<string
     const service = matchService(plan.channelName)
     if (!service) continue
     if (enabledServiceKeys && !enabledServiceKeys.has(service.key)) continue
-    result.push({ service, id: plan.id, start: new Date(plan.startedAt).getTime() + JST_OFFSET_MS })
+    result.push({
+      service,
+      channelName: plan.channelName,
+      ids: [plan.id],
+      start: new Date(plan.startedAt).getTime() + JST_OFFSET_MS,
+    })
   }
-  return result.sort((a, b) => a.start - b.start)
+  return dropChannelRepeats(result.sort((a, b) => a.start - b.start))
+}
+
+// 「ABEMAビデオ」と「ABEMAアニメ」のように、1 つのサービスが複数のチャンネルで同じ回を
+// 時間差で配信することがある。別チャンネルの予定が直前にあれば、早いほうだけを残す。
+// 同じチャンネルの予定は連続話数の配信なのでまとめない。
+function dropChannelRepeats(sorted: readonly ServicePlan[]): ServicePlan[] {
+  const kept: ServicePlan[] = []
+  for (const plan of sorted) {
+    const original = kept.find((k) =>
+      k.service.key === plan.service.key && k.channelName !== plan.channelName &&
+      plan.start - k.start <= CHANNEL_REPEAT_MS,
+    )
+    // 最終話の判定はサービスの最後の予定の ID で行うため、まとめた予定の ID も引き継ぐ
+    if (original) original.ids.push(...plan.ids)
+    else kept.push(plan)
+  }
+  return kept
 }
 
 function plansByService(plans: readonly ServicePlan[]): Map<string, ServicePlan[]> {
@@ -188,7 +214,7 @@ function plansByService(plans: readonly ServicePlan[]): Map<string, ServicePlan[
 // そのサービスの最後の予定が最終話と確認でき、すでに配信済みか。
 // 他のサービスの登録済みの遅れ配信は、この判定に関係なく表示する。
 function hasEnded(work: ScheduleWork, last: ServicePlan, now: Date): boolean {
-  if (!work.finalProgramIds?.includes(last.id)) return false
+  if (!last.ids.some((id) => work.finalProgramIds?.includes(id))) return false
   return last.start <= now.getTime() + JST_OFFSET_MS
 }
 
