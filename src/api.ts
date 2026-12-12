@@ -151,6 +151,7 @@ interface ScanResponse {
 
 interface EpisodeProgram {
   annictId: number
+  startedAt?: string
   episode: {
     annictId: number
     title: string | null
@@ -466,7 +467,9 @@ async function completeWorks(ctx: FetchContext, works: Work[], mode: FetchMode):
   return normalized
 }
 
-// 次回が未登録のサービスがある作品について、最後の予定が最終話と確認できるかを調べる。
+// 次回が未登録のサービスがある作品について、そのサービスの最後の予定が最終話と
+// 確認できるかを調べる。確認したい予定が見つかるか、その日時より古いページに達する
+// まで新しい順にたどる(他局の予定が多い作品でも、最終話の予定を取りこぼさない)。
 // 取得に失敗した作品は未確認(null)のままにし、推定枠を残す。
 async function fetchFinalEpisodes(
   ctx: FetchContext,
@@ -474,33 +477,72 @@ async function fetchFinalEpisodes(
   mode: Extract<FetchMode, { kind: 'airing' }>,
 ): Promise<void> {
   const threshold = mode.range.start - GRACE_MS
-  const targets = works.filter((work) => {
-    if (work.media !== 'TV' && work.media !== 'WEB') return false
-    // サービスごとの最後の予定が、推定枠の候補(過去 14 日の猶予内)になるか
-    const lastByChannel = new Map<string, number>()
-    for (const plan of work.programs) lastByChannel.set(plan.channelName, new Date(plan.startedAt).getTime())
-    return [...lastByChannel.values()].some((last) => last <= mode.now.getTime() && last >= threshold)
-  })
-  const pseudo = (work: ScheduleWork) => ({ annictId: work.annictId }) as Work
-  await Promise.all(chunk(targets, 10).map(async (batch) => {
-    try {
-      const { result } = await fetchProgramsBatch<{ nodes: (EpisodeProgram | null)[] }>(
-        ctx, batch.map((work) => ({ work: pseudo(work), after: null })), 'DESC', 100,
-        'nodes { annictId episode { annictId title numberText nextEpisode { annictId } } }',
-        { warnOnPartial: false },
-      )
-      for (const [index, work] of batch.entries()) {
-        const page = result[index]
-        if (!page) continue
-        work.finalProgramIds = page.nodes
-          .filter((node): node is EpisodeProgram => isConfirmedFinal(node))
-          .map((node) => node.annictId)
-      }
-    } catch (e) {
-      if (e instanceof AbortedError) throw e
-      // 終了判定の材料が取れなくても表示は続ける(推定枠が残るだけ)
+  interface Target {
+    work: ScheduleWork
+    // 確認したい予定(サービスごとの最後の予定で、推定枠の候補になるもの)
+    wanted: Map<number, number>
+    found: number[]
+    after: string | null
+  }
+  let pending: Target[] = []
+  for (const work of works) {
+    if (work.media !== 'TV' && work.media !== 'WEB') continue
+    const lastByService = new Map<string, { id: number; start: number }>()
+    for (const plan of work.programs) {
+      const key = matchService(plan.channelName)?.key ?? plan.channelName
+      lastByService.set(key, { id: plan.id, start: new Date(plan.startedAt).getTime() })
     }
-  }))
+    const wanted = new Map<number, number>()
+    for (const { id, start } of lastByService.values()) {
+      if (start <= mode.now.getTime() && start >= threshold) wanted.set(id, start)
+    }
+    if (wanted.size > 0) pending.push({ work, wanted, found: [], after: null })
+  }
+  const pseudo = (work: ScheduleWork) => ({ annictId: work.annictId }) as Work
+  const seenCursors = new Map<number, Set<string>>()
+  while (pending.length > 0) {
+    const next: Target[] = []
+    await Promise.all(chunk(pending, 10).map(async (batch) => {
+      try {
+        const { result } = await fetchProgramsBatch<{
+          pageInfo: { hasNextPage: boolean; endCursor: string | null }
+          nodes: (EpisodeProgram | null)[]
+        }>(
+          ctx, batch.map(({ work, after }) => ({ work: pseudo(work), after })), 'DESC', 100,
+          'pageInfo { hasNextPage endCursor }\n          nodes { annictId startedAt episode { annictId title numberText nextEpisode { annictId } } }',
+          { warnOnPartial: false },
+        )
+        for (const [index, target] of batch.entries()) {
+          const page = result[index]
+          if (!page) continue
+          let oldest = Infinity
+          for (const node of page.nodes) {
+            if (!node) continue
+            const startedAt = node.startedAt
+            if (startedAt) oldest = Math.min(oldest, new Date(startedAt).getTime())
+            if (!target.wanted.has(node.annictId)) continue
+            target.wanted.delete(node.annictId)
+            if (isConfirmedFinal(node)) target.found.push(node.annictId)
+          }
+          const earliestWanted = Math.min(...target.wanted.values())
+          const cursor = page.pageInfo.endCursor
+          const seen = seenCursors.get(target.work.annictId) ?? new Set<string>()
+          if (target.wanted.size > 0 && page.pageInfo.hasNextPage && cursor && !seen.has(cursor) && oldest >= earliestWanted) {
+            seen.add(cursor)
+            seenCursors.set(target.work.annictId, seen)
+            target.after = cursor
+            next.push(target)
+          } else {
+            target.work.finalProgramIds = target.found
+          }
+        }
+      } catch (e) {
+        if (e instanceof AbortedError) throw e
+        // 終了判定の材料が取れなくても表示は続ける(推定枠が残るだけ)
+      }
+    }))
+    pending = next
+  }
 }
 
 export interface SeasonFetchOptions {

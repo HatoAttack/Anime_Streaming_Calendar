@@ -27,8 +27,10 @@ export interface Source {
 export interface SourceState {
   source: Source
   works: ScheduleWork[]
-  // 表示中のデータを取得した日時(ISO 8601)。未取得なら null
+  // 表示中のデータを最後に取得した日時(ISO 8601)。未取得なら null
   fetchedAt: string | null
+  // 欠けなく取得できた最後の日時。一部が欠けた取得の後は fetchedAt より古くなる
+  completeAt: string | null
   loading: boolean
   // 表示中のデータの一部が欠けている可能性がある
   partial: boolean
@@ -71,7 +73,7 @@ export const CACHE_MAX_AGE_MS = 60 * 60 * 1000
 export async function loadSources(sources: readonly Source[], options: LoadOptions): Promise<SourceState[]> {
   const queue = options.queue ?? new RequestQueue()
   const states: SourceState[] = sources.map((source) => ({
-    source, works: [], fetchedAt: null, loading: true, partial: false, error: null,
+    source, works: [], fetchedAt: null, completeAt: null, loading: true, partial: false, error: null,
   }))
   const emit = () => {
     if (!options.signal?.aborted) options.onUpdate(states.map((state) => ({ ...state })))
@@ -89,7 +91,13 @@ export async function loadSources(sources: readonly Source[], options: LoadOptio
       // 欠けがなく、今の表示期間で取得した結果なら、期限内は取得し直さない
       const fresh = options.maxAgeMs !== undefined && !cached.partial && cached.rangeStart === rangeStart &&
         Date.now() - new Date(cached.fetchedAt).getTime() < options.maxAgeMs
-      update({ works: cached.works, fetchedAt: cached.fetchedAt, partial: cached.partial, loading: !fresh })
+      update({
+        works: cached.works,
+        fetchedAt: cached.fetchedAt,
+        completeAt: cached.partial ? null : cached.fetchedAt,
+        partial: cached.partial,
+        loading: !fresh,
+      })
       if (fresh) return
     }
 
@@ -108,10 +116,27 @@ export async function loadSources(sources: readonly Source[], options: LoadOptio
     try {
       if (source.kind === 'carry') await fetchCarryOver(ctx, source.season, { mode, onWorks })
       else await fetchSeason(ctx, source.season, { mode: source.kind === 'full' ? { kind: 'full' } : mode, onWorks })
-      const entry = { key: source.key, version: CACHE_VERSION, fetchedAt: startedAt, rangeStart, works: fresh, partial: warned }
-      update({ works: [...fresh], fetchedAt: startedAt, partial: warned, loading: false })
-      // 一部が欠けた結果で、欠けのない保存結果を上書きしない
-      if (!warned || !cached || cached.partial) await options.cache.write(entry).catch(() => undefined)
+      if (!warned) {
+        // 欠けなく取得できたときだけ、保存済みの結果を丸ごと置き換える
+        update({ works: [...fresh], fetchedAt: startedAt, completeAt: startedAt, partial: false, loading: false })
+        await options.cache.write({ key: source.key, version: CACHE_VERSION, fetchedAt: startedAt, rangeStart, works: fresh, partial: false })
+          .catch(() => undefined)
+        return
+      }
+      // 一部が欠けた取得では、保存済みの結果に取得できた分を重ね、欠けた作品や予定を消さない。
+      // 欠けのない保存結果は上書きしない
+      const merged = cached ? mergeWorks([cached.works, fresh]) : [...fresh]
+      update({
+        works: merged,
+        fetchedAt: startedAt,
+        completeAt: cached && !cached.partial ? cached.fetchedAt : null,
+        partial: true,
+        loading: false,
+      })
+      if (!cached || cached.partial) {
+        await options.cache.write({ key: source.key, version: CACHE_VERSION, fetchedAt: startedAt, rangeStart, works: merged, partial: true })
+          .catch(() => undefined)
+      }
     } catch (e) {
       if (e instanceof AbortedError || options.signal?.aborted) return
       // 表示済みのデータは消さず、欠損として知らせる
@@ -121,6 +146,7 @@ export async function loadSources(sources: readonly Source[], options: LoadOptio
         error: e instanceof Error ? e.message : String(e),
         works: cached ? mergeWorks([cached.works, fresh]) : [...fresh],
         fetchedAt: cached?.fetchedAt ?? null,
+        completeAt: cached && !cached.partial ? cached.fetchedAt : null,
       })
     }
   }))

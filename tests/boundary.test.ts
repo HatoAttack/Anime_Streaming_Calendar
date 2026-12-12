@@ -126,6 +126,23 @@ describe('クール切り替え期の番組表', () => {
     expect(summary(buildWeek(merged, null, now))).toHaveLength(2)
   })
 
+  it('推定枠だけを根拠に、登録済みの最速配信を遅れ配信扱いにしない', () => {
+    // A(Netflix)は初回が最速で、今週は 10/3 23:00 に登録済み。
+    // B(dアニメストア)は後発で、9/26 21:00 を最後に未登録のため 10/3 21:00 が推定枠になる
+    const now = new Date('2026-10-02T03:00:00Z')
+    const programs = [
+      program('2026-07-01T14:00:00Z', 'Netflix'),
+      program('2026-07-02T12:00:00Z', 'dアニメストア'),
+      program('2026-09-26T12:00:00Z', 'dアニメストア'),
+      program('2026-10-03T14:00:00Z', 'Netflix'),
+    ]
+    const result = summary(buildWeek([work(1, programs)], null, now))
+    expect(result.map(({ date, time, status, isLate, services }) => [date, time, status, isLate, services])).toEqual([
+      ['10/3', '21:00', 'estimated', true, ['danime']],
+      ['10/3', '23:00', 'registered', false, ['netflix']],
+    ])
+  })
+
   it('他クールのプレビューでは曜日ごとに全作品を並べる', () => {
     const now = new Date('2026-10-02T03:00:00Z')
     const result = summary(buildWeek([work(1, summerWork())], null, now, false))
@@ -349,7 +366,7 @@ describe('取得から表示まで(モック)', () => {
     expect(mergeSourceWorks(updates[0]).length).toBeGreaterThan(0)
   })
 
-  it('一部が欠けた取得結果で、欠けのない保存結果を上書きしない', async () => {
+  it('部分応答で一部の作品が欠けても、保存済みの番組を表示に残し、欠けのない保存結果を上書きしない', async () => {
     vi.useFakeTimers()
     const now = new Date('2026-10-02T03:00:00Z')
     vi.setSystemTime(now)
@@ -358,15 +375,63 @@ describe('取得から表示まで(モック)', () => {
     const cache = createMemoryCache()
     await runLoad(now, server, cache)
     const good = await cache.read('airing:2026-autumn')
+    expect(good!.works.some((w) => w.annictId === 2)).toBe(true)
+
+    // 更新時は HTTP 200 で、秋の作品(ID 2)だけ null と GraphQL の errors を返す
+    vi.setSystemTime(now.getTime() + 2 * 60 * 60 * 1000)
     vi.stubGlobal('fetch', async (url: string, init: { body: string }) => {
       const res = await server.fetch(url, init)
       if (!init.body.includes('SeasonWorks')) return res
-      const body = await res.json()
+      const body = await res.json() as { data: { searchWorks: { nodes: ({ annictId: number } | null)[] } } }
+      body.data.searchWorks.nodes = body.data.searchWorks.nodes.map((node) => (node?.annictId === 2 ? null : node))
       return { ...res, ok: true, status: 200, json: async () => ({ ...body, errors: [{ message: 'partial' }] }) } as Response
     })
     const { states } = await runLoad(now, server, cache)
-    expect(states.find((s) => s.source.key === 'airing:2026-autumn')!.partial).toBe(true)
+    const autumn = states.find((s) => s.source.key === 'airing:2026-autumn')!
+    expect(autumn.partial).toBe(true)
+    expect(autumn.loading).toBe(false)
+    // 最後に欠けなく取得できた日時と、今回の取得日時を区別する
+    expect(autumn.completeAt).toBe(good!.fetchedAt)
+    expect(autumn.fetchedAt).not.toBe(good!.fetchedAt)
+    const days = buildWeek(mergeSourceWorks(states), null, now)
+    expect(summary(days).filter((entry) => entry.workId === 2).map(({ date, status }) => [date, status])).toEqual([
+      ['10/4', 'registered'],
+    ])
     expect(await cache.read('airing:2026-autumn')).toEqual(good)
+  })
+
+  it('最新100件より後ろにある先行サービスの最終話も確認し、翌週に推定枠を出さない', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-10-12T03:00:00Z')
+    vi.setSystemTime(now)
+    const programs: MockWork['programs'] = []
+    let id = 600000
+    const push = (startedAt: number, name: string, episodeId: number | null) => programs.push({
+      annictId: id++, startedAt: new Date(startedAt).toISOString(), rebroadcast: false, channel: { annictId: 1, name }, episodeId,
+    })
+    const day = 86400000
+    // 第1話〜第12話: Netflix は土曜 0:00、dアニメストアは月曜 12:00
+    for (let e = 0; e < 12; e++) {
+      push(Date.UTC(2026, 6, 17, 15) + e * 7 * day, 'Netflix', 500 + e)
+      push(Date.UTC(2026, 6, 20, 3) + e * 7 * day, 'dアニメストア', 500 + e)
+    }
+    // Netflix の最終話(10/3)の後に、他局の予定が 120 件と dアニメストアの最終話の遅れ配信(10/5)が続く
+    for (let i = 0; i < 120; i++) push(Date.UTC(2026, 9, 3, 1) + i * 3600000, `テレビ局${i % 9}`, 511)
+    push(Date.UTC(2026, 9, 10, 3), 'dアニメストア', 511)
+    const works = mockWithCrafted(now)
+    works.push({
+      annictId: 4, title: '他局の多い作品', media: 'TV', officialSiteUrl: null, seasonName: 'SUMMER', seasonSlug: '2026-summer',
+      programs, episodeIds: Array.from({ length: 12 }, (_, e) => 500 + e), finalTitled: true, watchersCount: 0,
+    })
+    const server = createMockServer({ works, latencyMs: 100 })
+    vi.stubGlobal('fetch', server.fetch)
+    const { states } = await runLoad(now, server)
+    const work4 = mergeSourceWorks(states).find((w) => w.annictId === 4)!
+    const netflixFinal = work4.programs.filter((p) => p.channelName === 'Netflix').at(-1)!.id
+    expect(work4.finalProgramIds).toContain(netflixFinal)
+    const days = buildWeek(mergeSourceWorks(states), null, now)
+    // Netflix は 10/3 で終了(10/17 の推定枠なし)。dアニメストアの遅れ配信の最終話(10/10)は過ぎたので推定しない
+    expect(summary(days).filter((entry) => entry.workId === 4)).toEqual([])
   })
 
   it('一部のクールの取得に失敗しても、保存済みの番組表を残して欠損を知らせる', async () => {

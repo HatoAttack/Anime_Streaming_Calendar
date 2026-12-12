@@ -331,6 +331,8 @@ function workSeason(
 // 初回配信が最も早いサービスを最速とし、そのサービスが入る各列で表示時刻が
 // 最も早い枠を最速枠にする(それ以外が遅れ配信)。曜日順や 00:00 をまたぐ
 // 時刻順には依存させない。同じ列なのに遅い 1 サービスだけ残るのも防ぐ。
+// ただし最速サービスの枠が登録済みなら、同じ列の推定枠は比較に使わない
+// (推定枠だけを根拠に、登録済みの最速配信を遅れ配信として隠さない)。
 function pickFastestSlots(
   slots: readonly Slot[],
   firstStartByService: ReadonlyMap<string, number>,
@@ -350,9 +352,13 @@ function pickFastestSlots(
   if (fastestKey === null) return result
   const columns = new Set(slots.filter((slot) => slot.services.some((s) => s.key === fastestKey)).map((slot) => slot.column))
   for (const column of columns) {
+    const fastestRegistered = slots.some((slot) =>
+      slot.column === column && slot.status === 'registered' && slot.services.some((s) => s.key === fastestKey),
+    )
     let earliest = -1
     for (const [index, slot] of slots.entries()) {
       if (slot.column !== column) continue
+      if (fastestRegistered && slot.status !== 'registered') continue
       if (earliest < 0 || slot.minutes < slots[earliest].minutes) earliest = index
     }
     result.add(earliest)

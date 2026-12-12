@@ -549,7 +549,7 @@ export default function App() {
     const controller = new AbortController()
     loadController.current = controller
     setSourceStates(sources.map((source) => ({
-      source, works: [], fetchedAt: null, loading: true, partial: false, error: null,
+      source, works: [], fetchedAt: null, completeAt: null, loading: true, partial: false, error: null,
     })))
     await loadSources(sources, {
       token: accessToken,
@@ -765,7 +765,9 @@ export default function App() {
       )}
       {token && partialSources.length > 0 && (
         <p className="status" role="status">
-          {partialSources.map((state) => state.source.label).join('・')}の一部の配信予定を取得できませんでした。表示内容に欠けがある可能性があります。
+          {partialSources.map((state) => state.source.label).join('・')}の一部の配信予定を取得できませんでした。取得できた分を前回までの結果に重ねて表示しているため、欠けや古い予定がある可能性があります。
+          {partialSources.every((state) => state.completeAt) &&
+            `(欠けなく取得できた最後の日時: ${formatFetchedAt(partialSources.map((state) => state.completeAt!).sort()[0])})`}
         </p>
       )}
       {token && failedSources.length > 0 && (
