@@ -400,6 +400,56 @@ describe('取得から表示まで(モック)', () => {
     expect(await cache.read('airing:2026-autumn')).toEqual(good)
   })
 
+  it('部分取得で表示した新番組は、再読み込み中も通信失敗後も消さない', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-10-02T03:00:00Z')
+    vi.setSystemTime(now)
+    const server = createMockServer({ works: mockWithCrafted(now), latencyMs: 100 })
+    type Body = { data: { searchWorks: { nodes: ({ annictId: number } | null)[] } } }
+    // 秋の作品(ID 2)を含めるかと、GraphQL の errors を付けるかを切り替える
+    const respond = (includeB: boolean, partial: boolean) => async (url: string, init: { body: string }) => {
+      const res = await server.fetch(url, init)
+      if (!init.body.includes('SeasonWorks')) return res
+      const body = await res.json() as Body
+      if (!includeB) body.data.searchWorks.nodes = body.data.searchWorks.nodes.filter((node) => node?.annictId !== 2)
+      const json = partial ? { ...body, errors: [{ message: 'partial' }] } : body
+      return { ...res, ok: true, status: 200, json: async () => json } as Response
+    }
+    const cache = createMemoryCache()
+    const load = async (previous?: SourceState[]) => {
+      const updates: SourceState[][] = []
+      const promise = loadSources(planSources(now, null), {
+        token: 't', cache, now, previous, onUpdate: (s) => updates.push(s),
+      })
+      await vi.runAllTimersAsync()
+      return { states: await promise, updates }
+    }
+    const hasB = (states: readonly SourceState[]) => mergeSourceWorks(states).some((w) => w.annictId === 2)
+
+    // 1. 欠けなく取得(B はまだ登録されていない)
+    vi.stubGlobal('fetch', respond(false, false))
+    const first = await load()
+    expect(hasB(first.states)).toBe(false)
+    // 2. 部分応答で B を取得。画面には出るが、欠けのない保存結果(B なし)は上書きしない
+    vi.stubGlobal('fetch', respond(true, true))
+    const second = await load(first.states)
+    expect(hasB(second.states)).toBe(true)
+    expect((await cache.read('airing:2026-autumn'))!.works.some((w) => w.annictId === 2)).toBe(false)
+    // 3. 再読み込みして通信に失敗しても、直前の表示にあった B を残す
+    vi.stubGlobal('fetch', async () => ({ ok: false, status: 503, headers: new Headers() }) as Response)
+    const third = await load(second.states)
+    expect(third.updates.every(hasB)).toBe(true)
+    expect(hasB(third.states)).toBe(true)
+    expect(third.states.find((s) => s.source.key === 'airing:2026-autumn')!.error).toContain('HTTP 503')
+    const days = buildWeek(mergeSourceWorks(third.states), null, now)
+    expect(summary(days).filter((entry) => entry.workId === 2).map(({ date }) => date)).toEqual(['10/4'])
+
+    // 4. 欠けなく取り直せたら最新の結果に置き換え、消えた作品は残さない
+    vi.stubGlobal('fetch', respond(false, false))
+    const fourth = await load(third.states)
+    expect(hasB(fourth.states)).toBe(false)
+  })
+
   it('最新100件より後ろにある先行サービスの最終話も確認し、翌週に推定枠を出さない', async () => {
     vi.useFakeTimers()
     const now = new Date('2026-10-12T03:00:00Z')

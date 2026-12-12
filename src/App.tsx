@@ -7,7 +7,7 @@ import {
 } from './api'
 import { createIndexedDbCache } from './cache'
 import { buildWeek, type CalendarEntry, type DayColumn } from './calendar'
-import { CACHE_MAX_AGE_MS, loadSources, mergeSourceWorks, planSources, type SourceState } from './loader'
+import { CACHE_MAX_AGE_MS, initialStates, loadSources, mergeSourceWorks, planSources, type SourceState } from './loader'
 import type { ScheduleWork } from './schedule'
 import { faviconUrl, SERVICES, serviceSearchUrl } from './services'
 import type { Season } from './api'
@@ -542,16 +542,19 @@ export default function App() {
   )
   const cache = useMemo(() => createIndexedDbCache(), [])
   const loadController = useRef<AbortController | null>(null)
+  // 直前に表示していた状態(どのトークンで取得したものか)
+  const shownRef = useRef<{ token: string; states: SourceState[] } | null>(null)
 
   const load = useCallback(async (accessToken: string, force = false) => {
     // 古い読み込みの応答で新しい結果を上書きしないよう、前の読み込みを止める
     loadController.current?.abort()
     const controller = new AbortController()
     loadController.current = controller
-    setSourceStates(sources.map((source) => ({
-      source, works: [], fetchedAt: null, completeAt: null, loading: true, partial: false, error: null,
-    })))
+    // 同じトークンで直前に表示していた番組表は、取り直しの間も失敗時も残す
+    const previous = shownRef.current?.token === accessToken ? shownRef.current.states : undefined
+    setSourceStates(initialStates(sources, now, previous))
     await loadSources(sources, {
+      previous,
       token: accessToken,
       cache,
       now,
@@ -559,7 +562,9 @@ export default function App() {
       // 再読み込みボタンでは保存済みの結果が新しくても取得し直す
       maxAgeMs: force ? undefined : CACHE_MAX_AGE_MS,
       onUpdate: (states) => {
-        if (loadController.current === controller) setSourceStates(states)
+        if (loadController.current !== controller) return
+        shownRef.current = { token: accessToken, states }
+        setSourceStates(states)
       },
     })
   }, [sources, cache, now])
@@ -589,6 +594,7 @@ export default function App() {
     localStorage.removeItem(TOKEN_STORAGE_KEY)
     setToken('')
     loadController.current?.abort()
+    shownRef.current = null
     setSourceStates(null)
   }
 

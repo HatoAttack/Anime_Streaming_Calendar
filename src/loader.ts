@@ -31,6 +31,8 @@ export interface SourceState {
   fetchedAt: string | null
   // 欠けなく取得できた最後の日時。一部が欠けた取得の後は fetchedAt より古くなる
   completeAt: string | null
+  // 取得時の表示期間の開始(UTC ミリ秒)。他クールのプレビューでは null
+  rangeStart: number | null
   loading: boolean
   // 表示中のデータの一部が欠けている可能性がある
   partial: boolean
@@ -51,6 +53,29 @@ export function planSources(now: Date, selected: Season | null): Source[] {
   return sources
 }
 
+export function sourceRangeStart(source: Source, now: Date): number | null {
+  return source.kind === 'full' ? null : weekRange(now).start
+}
+
+// 同じソース・同じ表示期間で直前に表示していた状態。取り直しの間や失敗時の補完に使う
+function previousState(source: Source, now: Date, previous?: readonly SourceState[]): SourceState | undefined {
+  const rangeStart = sourceRangeStart(source, now)
+  return previous?.find((state) => state.source.key === source.key && state.rangeStart === rangeStart)
+}
+
+// 読み込み開始時の状態。直前の表示があればそれを残したまま読み込み中にする
+export function initialStates(sources: readonly Source[], now: Date, previous?: readonly SourceState[]): SourceState[] {
+  return sources.map((source) => {
+    const prev = previousState(source, now, previous)
+    return prev
+      ? { ...prev, source, loading: true, error: null }
+      : {
+          source, works: [], fetchedAt: null, completeAt: null,
+          rangeStart: sourceRangeStart(source, now), loading: true, partial: false, error: null,
+        }
+  })
+}
+
 export function mergeSourceWorks(states: readonly SourceState[]): ScheduleWork[] {
   return mergeWorks(states.map((state) => state.works))
 }
@@ -64,6 +89,9 @@ export interface LoadOptions {
   // 保存済みの結果がこの期間内に取得したもので欠けもなければ、取得し直さない。
   // 未指定なら常に裏で取得し直す(再読み込みボタン)
   maxAgeMs?: number
+  // 同じトークンで直前に表示していた状態。保存結果より新しい部分取得の結果を
+  // 取り直しの間も失敗時も残すために使う(表示期間が違うものは使わない)
+  previous?: readonly SourceState[]
   onUpdate: (states: SourceState[]) => void
 }
 
@@ -72,9 +100,7 @@ export const CACHE_MAX_AGE_MS = 60 * 60 * 1000
 
 export async function loadSources(sources: readonly Source[], options: LoadOptions): Promise<SourceState[]> {
   const queue = options.queue ?? new RequestQueue()
-  const states: SourceState[] = sources.map((source) => ({
-    source, works: [], fetchedAt: null, completeAt: null, loading: true, partial: false, error: null,
-  }))
+  const states = initialStates(sources, options.now, options.previous)
   const emit = () => {
     if (!options.signal?.aborted) options.onUpdate(states.map((state) => ({ ...state })))
   }
@@ -85,17 +111,23 @@ export async function loadSources(sources: readonly Source[], options: LoadOptio
       states[index] = { ...states[index], ...patch }
       emit()
     }
-    const rangeStart = source.kind === 'full' ? null : range.start
+    const rangeStart = sourceRangeStart(source, options.now)
+    const prev = previousState(source, options.now, options.previous)
     const cached = await options.cache.read(source.key).catch(() => null)
-    if (cached) {
+    // 取り直しの間と失敗時に表示する土台。保存結果に、直前の表示(保存結果より新しい
+    // 部分取得の結果を含みうる)を重ねる
+    const base = mergeWorks([cached?.works ?? [], prev?.works ?? []])
+    const lastComplete = prev?.completeAt ?? (cached && !cached.partial ? cached.fetchedAt : null)
+    if (cached || prev) {
       // 欠けがなく、今の表示期間で取得した結果なら、期限内は取得し直さない
-      const fresh = options.maxAgeMs !== undefined && !cached.partial && cached.rangeStart === rangeStart &&
+      const fresh = cached !== null && options.maxAgeMs !== undefined && !cached.partial &&
+        cached.rangeStart === rangeStart &&
         Date.now() - new Date(cached.fetchedAt).getTime() < options.maxAgeMs
       update({
-        works: cached.works,
-        fetchedAt: cached.fetchedAt,
-        completeAt: cached.partial ? null : cached.fetchedAt,
-        partial: cached.partial,
+        works: base,
+        fetchedAt: prev?.fetchedAt ?? cached?.fetchedAt ?? null,
+        completeAt: lastComplete,
+        partial: prev?.partial ?? cached?.partial ?? false,
         loading: !fresh,
       })
       if (fresh) return
@@ -109,8 +141,8 @@ export async function loadSources(sources: readonly Source[], options: LoadOptio
     const fresh: ScheduleWork[] = []
     const onWorks = (works: ScheduleWork[]) => {
       fresh.push(...works)
-      // 取得し直している間は、保存済みの結果に取得済みの分を重ねて表示する
-      update({ works: cached ? mergeWorks([cached.works, fresh]) : [...fresh] })
+      // 取得し直している間は、それまでの表示に取得済みの分を重ねる
+      update({ works: mergeWorks([base, fresh]) })
     }
     const mode = { kind: 'airing' as const, range, now: options.now }
     try {
@@ -123,13 +155,13 @@ export async function loadSources(sources: readonly Source[], options: LoadOptio
           .catch(() => undefined)
         return
       }
-      // 一部が欠けた取得では、保存済みの結果に取得できた分を重ね、欠けた作品や予定を消さない。
+      // 一部が欠けた取得では、それまでの表示に取得できた分を重ね、欠けた作品や予定を消さない。
       // 欠けのない保存結果は上書きしない
-      const merged = cached ? mergeWorks([cached.works, fresh]) : [...fresh]
+      const merged = mergeWorks([base, fresh])
       update({
         works: merged,
         fetchedAt: startedAt,
-        completeAt: cached && !cached.partial ? cached.fetchedAt : null,
+        completeAt: lastComplete,
         partial: true,
         loading: false,
       })
@@ -144,9 +176,9 @@ export async function loadSources(sources: readonly Source[], options: LoadOptio
         loading: false,
         partial: true,
         error: e instanceof Error ? e.message : String(e),
-        works: cached ? mergeWorks([cached.works, fresh]) : [...fresh],
-        fetchedAt: cached?.fetchedAt ?? null,
-        completeAt: cached && !cached.partial ? cached.fetchedAt : null,
+        works: mergeWorks([base, fresh]),
+        fetchedAt: prev?.fetchedAt ?? cached?.fetchedAt ?? null,
+        completeAt: lastComplete,
       })
     }
   }))
