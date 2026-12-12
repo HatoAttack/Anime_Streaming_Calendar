@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fetchSeasonWorks } from '../src/api'
+import { fetchSeasonWorks, isConfirmedFinal } from '../src/api'
 import type { Program } from '../src/types'
 
 afterEach(() => vi.unstubAllGlobals())
@@ -28,8 +28,9 @@ describe('fetchSeasonWorks', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     const works = await fetchSeasonWorks('test-token', '2026-autumn')
-    expect(works[0].programs?.nodes).toHaveLength(101)
-    expect(works[0].programs?.nodes[100]?.channel.name).toBe('Netflix')
+    // テレビ局の予定は正規化で落とし、101 件目の配信サービスだけが残る
+    expect(works[0].programs.map((plan) => plan.channelName)).toEqual(['Netflix'])
+    expect(works[0].latestProgramAt).toBe('2026-09-28T12:00:00Z')
     expect(JSON.parse(fetchMock.mock.calls[1][1].body).variables).toEqual({ id0: 1, after0: 'cursor-100' })
   })
 
@@ -48,7 +49,7 @@ describe('fetchSeasonWorks', () => {
 
     const works = await fetchSeasonWorks('test-token', '2026-autumn')
     expect(fetchMock).toHaveBeenCalledTimes(2)
-    expect(works.map((work) => work.programs?.nodes.length)).toEqual([2, 2])
+    expect(works.map((work) => work.programs.length)).toEqual([1, 1])
     expect(JSON.parse(fetchMock.mock.calls[1][1].body).variables).toEqual({
       id0: 1, after0: 'cursor-1', id1: 2, after1: 'cursor-2',
     })
@@ -127,7 +128,25 @@ describe('fetchSeasonWorks', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     const works = await fetchSeasonWorks('test-token', '2026-autumn', onWarning)
-    expect(works[0].programs?.nodes).toHaveLength(1)
+    expect(works[0].programs).toHaveLength(1)
     expect(onWarning).toHaveBeenCalledOnce()
+  })
+})
+
+describe('isConfirmedFinal', () => {
+  const episode = (title: string | null, next: boolean) => ({
+    annictId: 1,
+    episode: { annictId: 1, title, numberText: '第12話', nextEpisode: next ? { annictId: 2 } : null },
+  })
+
+  it('最終話と明示され、次の話数がない回だけを最終話とみなす', () => {
+    expect(isConfirmedFinal(episode('最終話 旅の終わり', false))).toBe(true)
+    expect(isConfirmedFinal(episode('最終回スペシャル', false))).toBe(true)
+  })
+
+  it('次の話数が未登録なだけ、または話数が欠けている回は確定させない', () => {
+    expect(isConfirmedFinal(episode('約束', false))).toBe(false)
+    expect(isConfirmedFinal(episode('最終話', true))).toBe(false)
+    expect(isConfirmedFinal({ annictId: 1, episode: null })).toBe(false)
   })
 })

@@ -4,6 +4,8 @@ export interface Channel {
 }
 
 export interface Program {
+  // Program.annictId。古いテストデータなどでは欠けることがある
+  annictId?: number
   startedAt: string
   rebroadcast: boolean
   channel: Channel

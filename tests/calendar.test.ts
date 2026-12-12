@@ -1,28 +1,36 @@
 import { describe, expect, it } from 'vitest'
 import { buildWeek } from '../src/calendar'
-import type { Program, Work } from '../src/types'
+import { normalizeWork, type ScheduleWork } from '../src/schedule'
+import type { Program } from '../src/types'
 
 const now = new Date('2026-09-28T03:00:00Z')
 
+let nextProgramId = 1
+
 function program(startedAt: string, name: string): Program {
-  return { startedAt, rebroadcast: false, channel: { annictId: 1, name } }
+  return { annictId: nextProgramId++, startedAt, rebroadcast: false, channel: { annictId: 1, name } }
 }
 
-function work(programs: Program[]): Work {
+function work(programs: Program[], overrides: Partial<ScheduleWork> = {}): ScheduleWork {
   return {
-    annictId: 1,
-    title: '検証用',
-    media: 'TV',
-    officialSiteUrl: null,
-    seasonName: 'AUTUMN',
-    programs: { nodes: programs, pageInfo: { hasNextPage: false, endCursor: null } },
+    ...normalizeWork({
+      annictId: 1,
+      title: '検証用',
+      media: 'TV',
+      officialSiteUrl: null,
+      seasonName: 'AUTUMN',
+      programs: { nodes: programs, pageInfo: { hasNextPage: false, endCursor: null } },
+    }),
+    ...overrides,
   }
 }
 
 describe('buildWeek', () => {
   it('does not treat the last registered schedule as the end of the series', () => {
     const days = buildWeek([work([program('2026-09-21T12:00:00Z', 'Netflix')])], null, now)
-    expect(days.flatMap((day) => day.entries)).toHaveLength(1)
+    expect(days.flatMap((day) => day.entries.map((entry) => [day.dateLabel, entry.status, entry.estimatedFromLabel]))).toEqual([
+      ['9/28', 'estimated', '9/21'],
+    ])
   })
 
   it('shows different times on the same weekday as separate entries', () => {
