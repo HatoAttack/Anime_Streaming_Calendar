@@ -1,4 +1,4 @@
-import { weekColumnMonths } from './calendar'
+import { CHANNEL_REPEAT_MS, weekColumnMonths } from './calendar'
 import { normalizeWork, type ScheduleWork } from './schedule'
 import { matchService } from './services'
 import type { Program, ProgramConnection, Work } from './types'
@@ -69,7 +69,10 @@ export function seasonsLabel(seasons: Season[]): string {
 
 // ---- 取得処理 ----
 
-const PROGRAM_FIELDS = 'annictId startedAt rebroadcast channel { annictId name } episode { annictId }'
+// Program.episode は GraphQL では必須だが、話数が未登録の予定(これからの回に多い)では
+// エラーになり、その予定ごと null で返る。予定そのものを取りこぼさないよう、ここでは
+// 話数を取得しない。話数が必要な予定だけ fetchEpisodeDetails で別に問い合わせる
+const PROGRAM_FIELDS = 'annictId startedAt rebroadcast channel { annictId name }'
 const WORK_FIELDS = `annictId
       title
       media
@@ -403,7 +406,9 @@ async function completeWorks(ctx: FetchContext, works: Work[], mode: FetchMode):
   const shown = works.filter((work) => work.media === 'TV' || work.media === 'WEB')
   if (mode.kind === 'full') {
     await completeDescending(ctx, shown)
-    return works.map((work) => normalizeWork(work))
+    const normalized = works.map((work) => normalizeWork(work))
+    await fetchEpisodeDetails(ctx, normalized, mode)
+    return normalized
   }
 
   const threshold = mode.range.start - GRACE_MS
@@ -463,40 +468,69 @@ async function completeWorks(ctx: FetchContext, works: Work[], mode: FetchMode):
   await completeDescending(ctx, needFull)
 
   const normalized = works.map((work) => normalizeWork(work, !skipped.has(work.annictId)))
-  await fetchFinalEpisodes(ctx, normalized, mode)
+  await fetchEpisodeDetails(ctx, normalized, mode)
   return normalized
 }
 
-// 次回が未登録のサービスがある作品について、そのサービスの最後の予定が最終話と
-// 確認できるかを調べる。確認したい予定が見つかるか、その日時より古いページに達する
-// まで新しい順にたどる(他局の予定が多い作品でも、最終話の予定を取りこぼさない)。
-// 取得に失敗した作品は未確認(null)のままにし、推定枠を残す。
-async function fetchFinalEpisodes(
+// 配信予定の話数を問い合わせ、次の 2 つに使う。
+// ・次回が未登録のサービスについて、その最後の予定が最終話と確認できるか
+// ・同じサービスの別チャンネルが近い時間に配信する予定(同じ回の再配信か)の話数
+// 確認したい予定が見つかるか、その日時より古いページに達するまで新しい順にたどる
+// (他局の予定が多い作品でも取りこぼさない)。話数が未登録の予定はエラーで null に
+// なるため、部分エラーは欠損として扱わない。取得に失敗した予定は未確認のままにする。
+async function fetchEpisodeDetails(
   ctx: FetchContext,
   works: ScheduleWork[],
-  mode: Extract<FetchMode, { kind: 'airing' }>,
+  mode: FetchMode,
 ): Promise<void> {
-  const threshold = mode.range.start - GRACE_MS
   interface Target {
     work: ScheduleWork
-    // 確認したい予定(サービスごとの最後の予定で、推定枠の候補になるもの)
+    // 確認したい予定と、その日時
     wanted: Map<number, number>
+    // 最終話かを確かめる予定(サービスごとの最後の予定で、推定枠の候補になるもの)
+    finalCandidates: Set<number>
     found: number[]
     after: string | null
   }
   let pending: Target[] = []
   for (const work of works) {
     if (work.media !== 'TV' && work.media !== 'WEB') continue
+    const wanted = new Map<number, number>()
+    const finalCandidates = new Set<number>()
     const lastByService = new Map<string, { id: number; start: number }>()
     for (const plan of work.programs) {
       const key = matchService(plan.channelName)?.key ?? plan.channelName
       lastByService.set(key, { id: plan.id, start: new Date(plan.startedAt).getTime() })
     }
-    const wanted = new Map<number, number>()
-    for (const { id, start } of lastByService.values()) {
-      if (start <= mode.now.getTime() && start >= threshold) wanted.set(id, start)
+    // 再配信をまとめるかを判定する範囲。今クール表示では表示期間と推定に使う範囲、
+    // 他クールのプレビューでは表示に使うサービスごとの最新の予定の付近
+    const inWindow = (key: string, start: number) => mode.kind === 'airing'
+      ? start >= mode.range.start - GRACE_MS - CHANNEL_REPEAT_MS && start < mode.range.end
+      : start >= lastByService.get(key)!.start - 2 * CHANNEL_REPEAT_MS
+    const recentByService = new Map<string, { id: number; start: number; channel: string }[]>()
+    for (const plan of work.programs) {
+      const key = matchService(plan.channelName)?.key ?? plan.channelName
+      const start = new Date(plan.startedAt).getTime()
+      if (!inWindow(key, start)) continue
+      const recent = (recentByService.get(key) ?? []).filter((other) => start - other.start <= CHANNEL_REPEAT_MS)
+      for (const other of recent) {
+        if (other.channel === plan.channelName) continue
+        wanted.set(other.id, other.start)
+        wanted.set(plan.id, start)
+      }
+      recent.push({ id: plan.id, start, channel: plan.channelName })
+      recentByService.set(key, recent)
     }
-    if (wanted.size > 0) pending.push({ work, wanted, found: [], after: null })
+    if (mode.kind === 'airing') {
+      const threshold = mode.range.start - GRACE_MS
+      for (const { id, start } of lastByService.values()) {
+        if (start <= mode.now.getTime() && start >= threshold) {
+          wanted.set(id, start)
+          finalCandidates.add(id)
+        }
+      }
+    }
+    if (wanted.size > 0) pending.push({ work, wanted, finalCandidates, found: [], after: null })
   }
   const pseudo = (work: ScheduleWork) => ({ annictId: work.annictId }) as Work
   const seenCursors = new Map<number, Set<string>>()
@@ -522,7 +556,9 @@ async function fetchFinalEpisodes(
             if (startedAt) oldest = Math.min(oldest, new Date(startedAt).getTime())
             if (!target.wanted.has(node.annictId)) continue
             target.wanted.delete(node.annictId)
-            if (isConfirmedFinal(node)) target.found.push(node.annictId)
+            const plan = target.work.programs.find((p) => p.id === node.annictId)
+            if (plan && node.episode) plan.episodeId = node.episode.annictId
+            if (target.finalCandidates.has(node.annictId) && isConfirmedFinal(node)) target.found.push(node.annictId)
           }
           const earliestWanted = Math.min(...target.wanted.values())
           const cursor = page.pageInfo.endCursor
@@ -533,7 +569,7 @@ async function fetchFinalEpisodes(
             target.after = cursor
             next.push(target)
           } else {
-            target.work.finalProgramIds = target.found
+            if (target.finalCandidates.size > 0) target.work.finalProgramIds = target.found
           }
         }
       } catch (e) {

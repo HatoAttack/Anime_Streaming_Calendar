@@ -100,7 +100,7 @@ const SIMULCAST_TOLERANCE_MINUTES = 30
 const STALE_PROGRAM_GRACE_MS = 14 * DAY_MS
 const WEEK_MS = 7 * DAY_MS
 // 同じサービスの別チャンネルがこの時間内に続けて配信したら、同じ回の再配信とみなす
-const CHANNEL_REPEAT_MS = DAY_MS
+export const CHANNEL_REPEAT_MS = DAY_MS
 
 function createColumns(now: Date): Column[] {
   const todayMidnight = jstTodayMidnight(now)

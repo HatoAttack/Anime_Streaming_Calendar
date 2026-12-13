@@ -147,7 +147,9 @@ function decodeCursor(cursor: string | null | undefined): number {
   return Number(cursor.split(':')[1])
 }
 
-function programNode(program: MockProgram, work: MockWork, withEpisode: boolean) {
+// 実際の API と同じく、話数が未登録の予定で episode を求めると、その予定は null になり
+// errors に記録される(Program.episode は必須のフィールドのため)
+function programNode(program: MockProgram, work: MockWork, withEpisode: boolean, errors: string[]) {
   const node: Record<string, unknown> = {
     annictId: program.annictId,
     startedAt: program.startedAt,
@@ -156,8 +158,12 @@ function programNode(program: MockProgram, work: MockWork, withEpisode: boolean)
   }
   if (withEpisode) {
     const index = work.episodeIds.indexOf(program.episodeId ?? -1)
+    if (index < 0) {
+      errors.push(`Program ${program.annictId} has no episode`)
+      return null
+    }
     const isLast = index === work.episodeIds.length - 1
-    node.episode = index < 0 ? null : {
+    node.episode = {
       annictId: work.episodeIds[index],
       title: isLast && work.finalTitled ? '最終話 旅の終わり' : `サブタイトル${index + 1}`,
       numberText: `第${index + 1}話`,
@@ -167,7 +173,7 @@ function programNode(program: MockProgram, work: MockWork, withEpisode: boolean)
   return node
 }
 
-function programConnection(work: MockWork, direction: string, first: number, after: string | null, withEpisode: boolean) {
+function programConnection(work: MockWork, direction: string, first: number, after: string | null, withEpisode: boolean, errors: string[]) {
   const sorted = [...work.programs].sort((a, b) =>
     direction === 'DESC' ? b.startedAt.localeCompare(a.startedAt) : a.startedAt.localeCompare(b.startedAt),
   )
@@ -176,11 +182,11 @@ function programConnection(work: MockWork, direction: string, first: number, aft
   const end = offset + slice.length
   return {
     pageInfo: { hasNextPage: end < sorted.length, endCursor: slice.length ? encodeCursor(direction, end) : null },
-    nodes: slice.map((program) => programNode(program, work, withEpisode)),
+    nodes: slice.map((program) => programNode(program, work, withEpisode, errors)),
   }
 }
 
-function workNode(work: MockWork, query: string, variables: Record<string, unknown>, selection: string) {
+function workNode(work: MockWork, query: string, variables: Record<string, unknown>, selection: string, errors: string[]) {
   const node: Record<string, unknown> = {
     annictId: work.annictId,
     title: work.title,
@@ -192,7 +198,7 @@ function workNode(work: MockWork, query: string, variables: Record<string, unkno
   if (match) {
     const [, direction, first, afterVar] = match
     const after = afterVar ? (variables[afterVar] as string) : null
-    node.programs = programConnection(work, direction, Number(first), after, /episode \{/.test(selection))
+    node.programs = programConnection(work, direction, Number(first), after, /episode \{/.test(selection), errors)
   }
   void query
   return node
@@ -206,6 +212,9 @@ export function createMockServer(options: MockServerOptions): MockServer {
   let inFlight = 0
 
   const handle = (query: string, variables: Record<string, unknown>) => {
+    const errors: string[] = []
+    const withErrors = <T extends object>(body: T) =>
+      errors.length > 0 ? { ...body, errors: errors.map((message) => ({ message })) } : body
     const data: Record<string, unknown> = {}
     // 別名付きの searchWorks(annictIds: [...]) を 1 つずつ解決する
     const aliasRe = /(\w+): searchWorks\(annictIds: \[\$(\w+)\], first: 1\) \{/g
@@ -216,22 +225,22 @@ export function createMockServer(options: MockServerOptions): MockServer {
         const end = index + 1 < aliases.length ? aliases[index + 1].index! : query.length
         const selection = query.slice(start, end)
         const work = byId.get(variables[alias[2]] as number)
-        data[alias[1]] = { nodes: work ? [workNode(work, query, variables, selection)] : [] }
+        data[alias[1]] = { nodes: work ? [workNode(work, query, variables, selection, errors)] : [] }
       }
-      return { data }
+      return withErrors({ data })
     }
     if (/searchWorks\(annictIds: \$ids, first: \d+\)/.test(query)) {
       const ids = variables.ids as number[]
       const selection = query.slice(query.indexOf('nodes {'))
-      return {
+      return withErrors({
         data: {
           searchWorks: {
             pageInfo: { hasNextPage: false, endCursor: null },
             nodes: ids.map((id) => byId.get(id)).filter((work): work is MockWork => Boolean(work))
-              .map((work) => workNode(work, query, variables, selection)),
+              .map((work) => workNode(work, query, variables, selection, errors)),
           },
         },
-      }
+      })
     }
     const seasonsMatch = /searchWorks\(\s*seasons: \$seasons/.exec(query)
     if (seasonsMatch) {
@@ -245,14 +254,14 @@ export function createMockServer(options: MockServerOptions): MockServer {
       const slice = sorted.slice(offset, offset + pageSize)
       const end = offset + slice.length
       const selection = query.slice(query.indexOf('nodes {'))
-      return {
+      return withErrors({
         data: {
           searchWorks: {
             pageInfo: { hasNextPage: end < sorted.length, endCursor: slice.length ? encodeCursor('W', end) : null },
-            nodes: slice.map((work) => workNode(work, query, variables, selection)),
+            nodes: slice.map((work) => workNode(work, query, variables, selection, errors)),
           },
         },
-      }
+      })
     }
     throw new Error(`mock: unsupported query\n${query}`)
   }

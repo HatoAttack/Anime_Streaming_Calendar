@@ -94,7 +94,11 @@ export function mergeWorks(lists: readonly (readonly ScheduleWork[])[]): Schedul
         continue
       }
       const plans = new Map(current.programs.map((plan) => [plan.id, plan]))
-      for (const plan of work.programs) plans.set(plan.id, plan)
+      for (const plan of work.programs) {
+        // 話数は別に問い合わせて埋めるため、分かっている側の値を残す
+        const known = plans.get(plan.id)?.episodeId
+        plans.set(plan.id, plan.episodeId == null && known != null ? { ...plan, episodeId: known } : plan)
+      }
       const latest = [current.latestProgramAt, work.latestProgramAt]
         .filter((v): v is string => v !== null)
         .sort((a, b) => programTime(b) - programTime(a))[0] ?? null
