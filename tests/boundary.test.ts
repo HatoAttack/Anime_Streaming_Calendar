@@ -366,6 +366,38 @@ describe('取得から表示まで(モック)', () => {
     expect(mergeSourceWorks(updates[0]).length).toBeGreaterThan(0)
   })
 
+  it('話数IDのない旧版の保存結果は期限内でも使わず、別の話数を両方表示する', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-10-02T03:00:00Z')
+    vi.setSystemTime(now)
+    const plan = (annictId: number, startedAt: string, name: string, episodeId: number) =>
+      ({ annictId, startedAt, rebroadcast: false, channel: { annictId: 1, name }, episodeId })
+    const works: MockWork[] = [{
+      annictId: 3, title: '別話の作品', media: 'TV', officialSiteUrl: null, seasonName: 'AUTUMN', seasonSlug: '2026-autumn',
+      programs: [
+        plan(820000, '2026-10-03T14:30:00Z', 'ABEMAビデオ', 920011),
+        plan(820001, '2026-10-03T16:00:00Z', 'ABEMAアニメ', 920012),
+      ],
+      episodeIds: [920011, 920012], watchersCount: 1,
+    }]
+    const server = createMockServer({ works, latencyMs: 100 })
+    vi.stubGlobal('fetch', server.fetch)
+    const { cache } = await runLoad(now, server)
+    const sources = planSources(now, null)
+    for (const { key } of sources) {
+      const entry = await cache.read(key)
+      if (!entry) continue
+      const old = entry.works.map((w) => ({ ...w, programs: w.programs.map((p) => ({ ...p, episodeId: undefined })) }))
+      await cache.write({ ...entry, version: 2, works: old })
+    }
+    const promise = loadSources(sources, { token: 't', cache, now, maxAgeMs: CACHE_MAX_AGE_MS, onUpdate: () => {} })
+    await vi.runAllTimersAsync()
+    const days = buildWeek(mergeSourceWorks(await promise), null, now)
+    expect(days.flatMap((day) => day.entries.map((entry) => [day.dateLabel, entry.time]))).toEqual([
+      ['10/3', '23:30'], ['10/4', '01:00'],
+    ])
+  })
+
   it('部分応答で一部の作品が欠けても、保存済みの番組を表示に残し、欠けのない保存結果を上書きしない', async () => {
     vi.useFakeTimers()
     const now = new Date('2026-10-02T03:00:00Z')

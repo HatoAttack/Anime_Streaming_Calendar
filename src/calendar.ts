@@ -69,7 +69,9 @@ interface Column {
 
 interface ServicePlan {
   service: StreamingService
+  channelName: string
   id: number
+  episodeId: number | null
   // シフト座標の開始時刻
   start: number
 }
@@ -97,6 +99,8 @@ const SIMULCAST_TOLERANCE_MINUTES = 30
 // 最後の登録予定からこの期間は、未登録の次回を推定枠として表示する
 const STALE_PROGRAM_GRACE_MS = 14 * DAY_MS
 const WEEK_MS = 7 * DAY_MS
+// 同じサービスの別チャンネルがこの時間内に続けて配信したら、同じ回の再配信とみなす
+const CHANNEL_REPEAT_MS = DAY_MS
 
 function createColumns(now: Date): Column[] {
   const todayMidnight = jstTodayMidnight(now)
@@ -147,10 +151,11 @@ export function buildWeek(
   const columns = createColumns(now)
   for (const work of works) {
     if (work.media !== 'TV' && work.media !== 'WEB') continue
-    const plans = servicePlans(work, enabledServiceKeys)
-    if (plans.length === 0) continue
+    const allPlans = servicePlans(work, enabledServiceKeys)
+    if (allPlans.length === 0) continue
+    const plans = dropChannelRepeats(allPlans)
     const occurrences = restrictToAiring
-      ? airingOccurrences(work, plans, columns, now)
+      ? airingOccurrences(work, plans, allPlans, columns, now)
       : previewOccurrences(plans, columns)
     for (const { column, entry } of entriesForWork(work, plans, occurrences, columns, now)) {
       columns[column].day.entries.push(entry)
@@ -170,9 +175,46 @@ function servicePlans(work: ScheduleWork, enabledServiceKeys: ReadonlySet<string
     const service = matchService(plan.channelName)
     if (!service) continue
     if (enabledServiceKeys && !enabledServiceKeys.has(service.key)) continue
-    result.push({ service, id: plan.id, start: new Date(plan.startedAt).getTime() + JST_OFFSET_MS })
+    result.push({
+      service,
+      channelName: plan.channelName,
+      id: plan.id,
+      episodeId: plan.episodeId ?? null,
+      start: new Date(plan.startedAt).getTime() + JST_OFFSET_MS,
+    })
   }
   return result.sort((a, b) => a.start - b.start)
+}
+
+// 「ABEMAビデオ」と「ABEMAアニメ」のように、1 つのサービスが複数のチャンネルで同じ回を
+// 時間差で配信することがある。その場合は早いほうだけを残す。
+// 話数が両方とも分かれば同じ話だけをまとめ、未登録なら時間の近さで判定する。
+// 1 つの枠には各チャンネルから 1 件しかまとめない(同じチャンネルの続きは別の話数のため)。
+function dropChannelRepeats(sorted: readonly ServicePlan[]): ServicePlan[] {
+  interface Group {
+    start: number
+    episodeId: number | null
+    channels: Set<string>
+  }
+  const kept: ServicePlan[] = []
+  const recentByService = new Map<string, Group[]>()
+  for (const plan of sorted) {
+    const recent = (recentByService.get(plan.service.key) ?? [])
+      .filter((group) => plan.start - group.start <= CHANNEL_REPEAT_MS)
+    recentByService.set(plan.service.key, recent)
+    const candidates = recent.filter((group) => !group.channels.has(plan.channelName))
+    const original =
+      candidates.find((group) => group.episodeId !== null && group.episodeId === plan.episodeId) ??
+      candidates.find((group) => group.episodeId === null || plan.episodeId === null)
+    if (original) {
+      original.channels.add(plan.channelName)
+      original.episodeId ??= plan.episodeId
+    } else {
+      kept.push(plan)
+      recent.push({ start: plan.start, episodeId: plan.episodeId, channels: new Set([plan.channelName]) })
+    }
+  }
+  return kept
 }
 
 function plansByService(plans: readonly ServicePlan[]): Map<string, ServicePlan[]> {
@@ -195,14 +237,17 @@ function hasEnded(work: ScheduleWork, last: ServicePlan, now: Date): boolean {
 function airingOccurrences(
   work: ScheduleWork,
   plans: readonly ServicePlan[],
+  // 別チャンネルの再配信をまとめる前の予定。最終話の確認はサービスの最後の予定で行うため
+  allPlans: readonly ServicePlan[],
   columns: readonly Column[],
   now: Date,
 ): Occurrence[] {
   const nowShifted = now.getTime() + JST_OFFSET_MS
   const occurrences: Occurrence[] = []
-  for (const list of plansByService(plans).values()) {
+  const lastByService = new Map(allPlans.map((plan) => [plan.service.key, plan]))
+  for (const [key, list] of plansByService(plans)) {
     const last = list[list.length - 1]
-    const ended = hasEnded(work, last, now)
+    const ended = hasEnded(work, lastByService.get(key) ?? last, now)
     for (const [index, column] of columns.entries()) {
       const registered = list.filter((plan) => plan.start >= column.start && plan.start < column.end)
       for (const plan of registered) {

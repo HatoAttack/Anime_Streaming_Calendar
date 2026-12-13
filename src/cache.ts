@@ -4,7 +4,7 @@
 import type { ScheduleWork } from './schedule'
 
 // 保存形式や判定方法を変えたら上げる。古い版の保存データは読まない
-export const CACHE_VERSION = 2
+export const CACHE_VERSION = 3
 
 export interface CachedSource {
   key: string
@@ -24,6 +24,10 @@ export interface SourceCache {
   write(entry: CachedSource): Promise<void>
 }
 
+function currentVersion(entry: CachedSource | undefined): CachedSource | null {
+  return entry && entry.version === CACHE_VERSION ? entry : null
+}
+
 const DB_NAME = 'aniyoubi'
 const STORE = 'sources'
 
@@ -31,7 +35,7 @@ export function createMemoryCache(): SourceCache {
   const store = new Map<string, CachedSource>()
   return {
     async read(key) {
-      return store.get(key) ?? null
+      return currentVersion(store.get(key))
     },
     async write(entry) {
       store.set(entry.key, structuredClone(entry))
@@ -64,7 +68,7 @@ export function createIndexedDbCache(): SourceCache {
           request.onsuccess = () => resolve(request.result as CachedSource | undefined)
           request.onerror = () => reject(request.error)
         })
-        return entry && entry.version === CACHE_VERSION ? entry : null
+        return currentVersion(entry)
       } catch {
         return fallback.read(key)
       }

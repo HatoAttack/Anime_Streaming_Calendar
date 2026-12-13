@@ -69,7 +69,7 @@ export function seasonsLabel(seasons: Season[]): string {
 
 // ---- 取得処理 ----
 
-const PROGRAM_FIELDS = 'annictId startedAt rebroadcast channel { annictId name }'
+const PROGRAM_FIELDS = 'annictId startedAt rebroadcast channel { annictId name } episode { annictId }'
 const WORK_FIELDS = `annictId
       title
       media

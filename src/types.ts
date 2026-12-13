@@ -9,6 +9,8 @@ export interface Program {
   startedAt: string
   rebroadcast: boolean
   channel: Channel
+  // 配信する話数。未登録の予定では null
+  episode?: { annictId: number } | null
 }
 
 export interface ProgramConnection {
