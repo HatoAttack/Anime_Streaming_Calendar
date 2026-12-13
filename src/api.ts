@@ -406,7 +406,9 @@ async function completeWorks(ctx: FetchContext, works: Work[], mode: FetchMode):
   const shown = works.filter((work) => work.media === 'TV' || work.media === 'WEB')
   if (mode.kind === 'full') {
     await completeDescending(ctx, shown)
-    return works.map((work) => normalizeWork(work))
+    const normalized = works.map((work) => normalizeWork(work))
+    await fetchEpisodeDetails(ctx, normalized, mode)
+    return normalized
   }
 
   const threshold = mode.range.start - GRACE_MS
@@ -479,9 +481,8 @@ async function completeWorks(ctx: FetchContext, works: Work[], mode: FetchMode):
 async function fetchEpisodeDetails(
   ctx: FetchContext,
   works: ScheduleWork[],
-  mode: Extract<FetchMode, { kind: 'airing' }>,
+  mode: FetchMode,
 ): Promise<void> {
-  const threshold = mode.range.start - GRACE_MS
   interface Target {
     work: ScheduleWork
     // 確認したい予定と、その日時
@@ -497,12 +498,20 @@ async function fetchEpisodeDetails(
     const wanted = new Map<number, number>()
     const finalCandidates = new Set<number>()
     const lastByService = new Map<string, { id: number; start: number }>()
+    for (const plan of work.programs) {
+      const key = matchService(plan.channelName)?.key ?? plan.channelName
+      lastByService.set(key, { id: plan.id, start: new Date(plan.startedAt).getTime() })
+    }
+    // 再配信をまとめるかを判定する範囲。今クール表示では表示期間と推定に使う範囲、
+    // 他クールのプレビューでは表示に使うサービスごとの最新の予定の付近
+    const inWindow = (key: string, start: number) => mode.kind === 'airing'
+      ? start >= mode.range.start - GRACE_MS - CHANNEL_REPEAT_MS && start < mode.range.end
+      : start >= lastByService.get(key)!.start - 2 * CHANNEL_REPEAT_MS
     const recentByService = new Map<string, { id: number; start: number; channel: string }[]>()
     for (const plan of work.programs) {
       const key = matchService(plan.channelName)?.key ?? plan.channelName
       const start = new Date(plan.startedAt).getTime()
-      lastByService.set(key, { id: plan.id, start })
-      if (start < threshold - CHANNEL_REPEAT_MS || start >= mode.range.end) continue
+      if (!inWindow(key, start)) continue
       const recent = (recentByService.get(key) ?? []).filter((other) => start - other.start <= CHANNEL_REPEAT_MS)
       for (const other of recent) {
         if (other.channel === plan.channelName) continue
@@ -512,10 +521,13 @@ async function fetchEpisodeDetails(
       recent.push({ id: plan.id, start, channel: plan.channelName })
       recentByService.set(key, recent)
     }
-    for (const { id, start } of lastByService.values()) {
-      if (start <= mode.now.getTime() && start >= threshold) {
-        wanted.set(id, start)
-        finalCandidates.add(id)
+    if (mode.kind === 'airing') {
+      const threshold = mode.range.start - GRACE_MS
+      for (const { id, start } of lastByService.values()) {
+        if (start <= mode.now.getTime() && start >= threshold) {
+          wanted.set(id, start)
+          finalCandidates.add(id)
+        }
       }
     }
     if (wanted.size > 0) pending.push({ work, wanted, finalCandidates, found: [], after: null })
