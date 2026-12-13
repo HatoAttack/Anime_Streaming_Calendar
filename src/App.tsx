@@ -67,7 +67,12 @@ function useTheme(): [ThemeMode, () => void] {
 const MAX_FAVICONS = 4
 
 function loadToken(): string {
-  return localStorage.getItem(TOKEN_STORAGE_KEY) ?? (import.meta.env.VITE_ANNICT_TOKEN as string | undefined) ?? ''
+  const saved = localStorage.getItem(TOKEN_STORAGE_KEY)
+  if (saved !== null) return saved
+  // Vite は環境変数の値をビルド時に埋め込む。公開する JS にトークンが混入しないよう、
+  // 参照ごと開発時に限定し、本番ビルドではこの分岐を取り除かせる
+  if (import.meta.env.DEV) return (import.meta.env.VITE_ANNICT_TOKEN as string | undefined) ?? ''
+  return ''
 }
 
 function loadIdList(key: string): number[] {
@@ -116,9 +121,23 @@ function TokenSetup({ onSave }: { onSave: (token: string) => void }) {
           </a>
           を開く
         </li>
-        <li>「個人用アクセストークン」を作成(スコープは「読み込み専用」でOK)</li>
+        <li>「個人用アクセストークン」を作成(スコープは「読み込み専用」を選ぶ)</li>
         <li>発行されたトークンを下に貼り付けて保存</li>
       </ol>
+      <div className="token-notice" id="token-notice">
+        <h3>トークンの取り扱いについて</h3>
+        <ul>
+          <li>
+            <strong>トークンは他人に教えないでください。</strong>
+            読み取り専用でも、トークンを持つ人は権限の範囲内でアカウントに関連する情報を取得できます。
+          </li>
+          <li>必ず読み取り専用の個人用アクセストークンを使用してください。</li>
+          <li>アニ曜日は、作品情報と放送・配信予定の取得にのみトークンを使用します。</li>
+          <li>
+            入力したトークンはこのブラウザの localStorage に保存されます。共用端末での利用にはご注意ください。
+          </li>
+        </ul>
+      </div>
       <form
         onSubmit={(e) => {
           e.preventDefault()
@@ -130,11 +149,12 @@ function TokenSetup({ onSave }: { onSave: (token: string) => void }) {
           value={input}
           onChange={(e) => setInput(e.target.value)}
           placeholder="アクセストークンを貼り付け"
+          aria-label="Annict の個人用アクセストークン"
+          aria-describedby="token-notice"
           autoFocus
         />
         <button type="submit" disabled={!input.trim()}>保存</button>
       </form>
-      <p className="note">トークンはこのブラウザの localStorage にのみ保存されます。</p>
     </div>
   )
 }
