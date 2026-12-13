@@ -398,6 +398,37 @@ describe('取得から表示まで(モック)', () => {
     ])
   })
 
+  it('話数が未登録の予定も取りこぼさず、同じ回の再配信は 1 枚にまとめ、欠損扱いにしない', async () => {
+    vi.useFakeTimers()
+    const now = new Date('2026-10-02T03:00:00Z')
+    vi.setSystemTime(now)
+    const plan = (annictId: number, startedAt: string, name: string, episodeId: number | null) =>
+      ({ annictId, startedAt, rebroadcast: false, channel: { annictId: 1, name }, episodeId })
+    // 先週の第10話は話数登録済み。今週の第11話はまだ話数が登録されていない
+    const works: MockWork[] = [{
+      annictId: 5, title: '話数未登録の作品', media: 'TV', officialSiteUrl: null, seasonName: 'AUTUMN', seasonSlug: '2026-autumn',
+      programs: [
+        plan(830000, '2026-09-29T14:30:00Z', 'ABEMAビデオ', 930010),
+        plan(830001, '2026-09-29T15:00:00Z', 'ABEMAアニメ', 930010),
+        plan(830002, '2026-10-06T14:30:00Z', 'ABEMAビデオ', null),
+        plan(830003, '2026-10-06T15:00:00Z', 'ABEMAアニメ', null),
+      ],
+      episodeIds: [930010], watchersCount: 1,
+    }]
+    const server = createMockServer({ works, latencyMs: 100 })
+    vi.stubGlobal('fetch', server.fetch)
+    const { states } = await runLoad(now, server)
+    expect(states.every((state) => !state.partial && state.error === null)).toBe(true)
+    const work5 = mergeSourceWorks(states).find((w) => w.annictId === 5)!
+    expect(work5.programs.map((p) => [p.id, p.episodeId ?? null])).toEqual([
+      [830000, 930010], [830001, 930010], [830002, null], [830003, null],
+    ])
+    const days = buildWeek(mergeSourceWorks(states), null, now)
+    expect(summary(days).filter((entry) => entry.workId === 5).map(({ date, time, status }) => [date, time, status])).toEqual([
+      ['10/6', '23:30', 'registered'],
+    ])
+  })
+
   it('部分応答で一部の作品が欠けても、保存済みの番組を表示に残し、欠けのない保存結果を上書きしない', async () => {
     vi.useFakeTimers()
     const now = new Date('2026-10-02T03:00:00Z')
